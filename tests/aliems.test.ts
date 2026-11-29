@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { parseOptionalPrice } from "@/lib/accounting";
+import {
+  callGeminiWithRetry,
+  getGeminiModelPriorityList,
+} from "@/lib/ai/gemini-client";
 import { requireRole } from "@/lib/api-helpers";
 import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from "@/lib/auth";
 import { verifySessionTokenEdge } from "@/lib/auth-edge";
@@ -7,13 +11,24 @@ import { buildSampleScannedBill, computeUpdatedSupplierBalance } from "@/lib/bil
 import { buildWeeklyCashFlowReport } from "@/lib/cashflow-ledger";
 import { MemoryJsonAdapter } from "@/lib/db/memory-json-adapter";
 import { buildWeeklyCashFlowPdfDoc } from "@/lib/pdf/weekly-cashflow-ledger";
+import {
+  computeQuickSalePreview,
+  findBestInventoryMatch,
+  normalizeQuickCommandResult,
+} from "@/lib/quick-command-helpers";
 import { checkRateLimit } from "@/lib/rate-limit";
+import {
+  normalizeScannedSaleBillPayload,
+  validateSaleBillCommit,
+} from "@/lib/sale-bill-helpers";
 import { sanitizePlainText } from "@/lib/sanitize";
 import {
   cashFlowReportSchema,
+  commitSaleBillSchema,
   createItemSchema,
   deleteCategorySchema,
   loginSchema,
+  quickCommandSchema,
   saleDispatchSchema,
 } from "@/lib/validation";
 
@@ -783,5 +798,329 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
     if (parsedReport.success) {
       expect(parsedReport.data.supplier).toBe("Umar Traders");
     }
+  });
+
+  it("matches Roman Urdu quick sale commands to tenant inventory, blocks foreign IDs, and computes stock/profit preview", async () => {
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    const tenant = await db.registerTenant({
+      businessName: "Pak Cooling Electronics",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Bilal Ahmed",
+      email: `bilal_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Pass!2026"),
+      includeStarterStock: true,
+    });
+
+    const foreignTenant = await db.registerTenant({
+      businessName: "Foreign Store",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Other Owner",
+      email: `other_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Pass!2026"),
+      includeStarterStock: true,
+    });
+
+    const ovForeign = await db.getTenantOverview(foreignTenant.tenant.id, foreignTenant.user.id);
+    const foreignItemId = ovForeign!.items[0].id;
+
+    let ov = await db.getTenantOverview(tenant.tenant.id, tenant.user.id);
+    const fanCategory = ov!.categories.find((c) => /fan/i.test(c.name)) || ov!.categories[0];
+
+    const createdFan = await db.createInventoryItem({
+      tenantId: tenant.tenant.id,
+      userId: tenant.user.id,
+      categoryId: fanCategory.id,
+      sku: "RYL-ACDC-56",
+      name: "Royal AC/DC Ceiling Fan 56in",
+      brand: "Royal",
+      unitCostPrice: 7800,
+      targetSalePrice: 10000,
+      qtyOnHand: 5,
+      reorderLevel: 2,
+    });
+
+    ov = await db.getTenantOverview(tenant.tenant.id, tenant.user.id);
+
+    // Schema check + XSS strip
+    const validCmd = quickCommandSchema.safeParse({
+      command: "<b>mene</b> royal fan ac/dc ceiling 10000 ka sell kia ha",
+    });
+    expect(validCmd.success).toBe(true);
+    if (validCmd.success) {
+      expect(validCmd.data.command).toBe("mene royal fan ac/dc ceiling 10000 ka sell kia ha");
+    }
+
+    // Even if an attacker or model returns a foreign tenant's item ID, normalization rejects it and matches only local catalog
+    const normalized = normalizeQuickCommandResult({
+      raw: {
+        intent: "SALE_DISPATCH",
+        matchedItemId: foreignItemId,
+        brandOrName: "Royal",
+        category: "Ceiling Fan",
+        itemTypeOrModel: "AC/DC",
+        quantity: 1,
+        unitPrice: 10000,
+        totalAmount: 10000,
+        notes: "Royal Ceiling Fan (AC/DC) - 1 pc @ Rs. 10,000",
+      },
+      rawCommand: "mene royal fan ac/dc ceiling 10000 ka sell kia ha",
+      items: ov!.items,
+      categories: ov!.categories,
+      suppliers: ov!.suppliers,
+    });
+
+    expect(normalized.matchedItemId).toBe(createdFan.item.id);
+    expect(normalized.matchedItemId).not.toBe(foreignItemId);
+    expect(normalized.warning).toBeNull();
+
+    const previewStats = computeQuickSalePreview({
+      item: createdFan.item,
+      quantity: 2,
+      unitPrice: 10000,
+    });
+    expect(previewStats.availableQty).toBe(5);
+    expect(previewStats.remainingQty).toBe(3);
+    expect(previewStats.insufficientStock).toBe(false);
+    expect(previewStats.totalAmount).toBe(20000);
+    expect(previewStats.estimatedProfit).toBe(4400);
+
+    const overQtyStats = computeQuickSalePreview({
+      item: createdFan.item,
+      quantity: 8,
+      unitPrice: 10000,
+    });
+    expect(overQtyStats.insufficientStock).toBe(true);
+
+    const fuzzy = findBestInventoryMatch(ov!.items, ov!.categories, ["royal", "ac/dc", "fan"]);
+    expect(fuzzy?.id).toBe(createdFan.item.id);
+  });
+
+  it("uses Gemini 3.x fallback priority list, skips 404 models immediately, and retries up to 5 transient attempts", async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevModel = process.env.GEMINI_MODEL;
+
+    try {
+      delete process.env.GEMINI_MODEL;
+      expect(getGeminiModelPriorityList()).toEqual([
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+      ]);
+
+      process.env.GEMINI_MODEL = "gemini-custom-test";
+      expect(getGeminiModelPriorityList()[0]).toBe("gemini-custom-test");
+      delete process.env.GEMINI_MODEL;
+
+      // Missing API key returns clean 503 without throwing
+      delete process.env.GEMINI_API_KEY;
+      const noKeyRes = await callGeminiWithRetry({
+        requestBody: "{}",
+        contextTag: "test:no-key",
+        backoffMs: [0, 0, 0, 0],
+      });
+      expect(noKeyRes.ok).toBe(false);
+      if (!noKeyRes.ok) {
+        expect(noKeyRes.status).toBe(503);
+      }
+
+      // Configured API key: 404 skips dead model immediately -> 503 transient retries -> 200 succeeds on 3rd attempt
+      process.env.GEMINI_API_KEY = "test-key";
+      const calledUrls: string[] = [];
+      let callCount = 0;
+
+      const mockFetch: typeof fetch = async (input) => {
+        calledUrls.push(String(input));
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: "Model not found" } }),
+            { status: 404, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (callCount === 2) {
+          return new Response(
+            JSON.stringify({ error: { message: "High demand 503" } }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      };
+
+      const res = await callGeminiWithRetry({
+        requestBody: "{}",
+        contextTag: "test:fallback",
+        fetchImpl: mockFetch,
+        backoffMs: [0, 0, 0, 0],
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.model).toBe("gemini-3.6-flash");
+        expect(res.attempts).toBe(3);
+        expect(res.text).toBe('{"ok":true}');
+      }
+      expect(calledUrls[0]).toContain("gemini-3.8-flash");
+      expect(calledUrls[1]).toContain("gemini-3.5-flash-lite");
+      expect(calledUrls[2]).toContain("gemini-3.6-flash");
+
+      // Exhausts up to 5 transient attempts cleanly without crashing
+      let failCalls = 0;
+      const all503Fetch: typeof fetch = async () => {
+        failCalls += 1;
+        return new Response(
+          JSON.stringify({ error: { message: "Temporary overload" } }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      };
+
+      const exhausted = await callGeminiWithRetry({
+        requestBody: "{}",
+        contextTag: "test:exhaust",
+        fetchImpl: all503Fetch,
+        backoffMs: [0, 0, 0, 0],
+      });
+      expect(exhausted.ok).toBe(false);
+      expect(exhausted.attempts).toBe(5);
+      expect(failCalls).toBe(5);
+    } finally {
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+
+      if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = prevModel;
+    }
+  });
+
+  it("normalizes scanned customer sale bills, prevents cross-tenant/over-stock commits, and commits multi-item sales", async () => {
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    const reg = await db.registerTenant({
+      businessName: "Hafiz Electric Mart",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Usman Tariq",
+      email: `usman_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+
+    const foreign = await db.registerTenant({
+      businessName: "Other Shop",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Other",
+      email: `foreign_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: true,
+    });
+    const ovForeign = await db.getTenantOverview(foreign.tenant.id, foreign.user.id);
+    const foreignItemId = ovForeign!.items[0].id;
+
+    let ov = await db.getTenantOverview(reg.tenant.id, reg.user.id);
+    const catId = ov!.categories[0].id;
+
+    const item1 = await db.createInventoryItem({
+      tenantId: reg.tenant.id,
+      userId: reg.user.id,
+      categoryId: catId,
+      sku: "SUP-770",
+      name: "SuperAsia 770 Washing Machine",
+      brand: "SuperAsia",
+      unitCostPrice: 12000,
+      targetSalePrice: 14500,
+      qtyOnHand: 4,
+      reorderLevel: 1,
+    });
+
+    ov = await db.getTenantOverview(reg.tenant.id, reg.user.id);
+
+    const parsedBill = normalizeScannedSaleBillPayload({
+      raw: {
+        customerName: "<script>alert(1)</script>Rashid Khan",
+        invoiceNumber: "INV-204",
+        billDate: "2026-11-29",
+        items: [
+          {
+            matchedItemId: foreignItemId, // Should be dropped & re-matched to tenant SKU
+            rawItemName: "2 SuperAsia 770",
+            brandOrName: "SuperAsia",
+            modelOrType: "770",
+            quantity: 2,
+            saleUnitPrice: 0,
+            lineTotal: 29000, // Should infer unit price = 14500
+            confidence: "high",
+          },
+        ],
+      },
+      items: ov!.items,
+      categories: ov!.categories,
+    });
+
+    expect(parsedBill.customerName).toBe("alert(1)Rashid Khan");
+    expect(parsedBill.items[0].matchedItemId).toBe(item1.item.id);
+    expect(parsedBill.items[0].matchedItemId).not.toBe(foreignItemId);
+    expect(parsedBill.items[0].saleUnitPrice).toBe(14500);
+    expect(parsedBill.grandTotal).toBe(29000);
+
+    // Schema validation
+    const validCommit = commitSaleBillSchema.safeParse({
+      customerName: "Rashid Khan",
+      invoiceNumber: "INV-204",
+      items: [
+        { matchedItemId: item1.item.id, quantity: 2, saleUnitPrice: 14500 },
+      ],
+    });
+    expect(validCommit.success).toBe(true);
+
+    // Aggregated over-stock validation fails BEFORE partial DB commits
+    const overStockCheck = validateSaleBillCommit({
+      rows: [
+        { matchedItemId: item1.item.id, quantity: 3, saleUnitPrice: 14500 },
+        { matchedItemId: item1.item.id, quantity: 2, saleUnitPrice: 14500 },
+      ],
+      tenantItems: ov!.items,
+    });
+    expect(overStockCheck.ok).toBe(false);
+
+    // Cross-tenant ID blocked
+    const foreignCheck = validateSaleBillCommit({
+      rows: [{ matchedItemId: foreignItemId, quantity: 1, saleUnitPrice: 5000 }],
+      tenantItems: ov!.items,
+    });
+    expect(foreignCheck.ok).toBe(false);
+
+    // Valid commit deducts stock & adds receivable
+    const validCheck = validateSaleBillCommit({
+      rows: [{ matchedItemId: item1.item.id, quantity: 2, saleUnitPrice: 14500 }],
+      tenantItems: ov!.items,
+    });
+    expect(validCheck.ok).toBe(true);
+
+    await db.recordSaleDispatch({
+      tenantId: reg.tenant.id,
+      userId: reg.user.id,
+      itemId: item1.item.id,
+      quantity: 2,
+      unitSalePrice: 14500,
+      customerName: parsedBill.customerName,
+      reference: parsedBill.invoiceNumber,
+      notes: "Customer Bill #INV-204",
+    });
+
+    ov = await db.getTenantOverview(reg.tenant.id, reg.user.id);
+    const updatedItem = ov!.items.find((i) => i.id === item1.item.id);
+    expect(updatedItem?.qtyOnHand).toBe(2);
+    expect(ov!.metrics.runningReceivableBalance).toBe(29000);
+    expect(ov!.metrics.inventoryAssetValue).toBe(24000);
   });
 });

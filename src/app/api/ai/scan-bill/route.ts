@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { callGeminiWithRetry } from "@/lib/ai/gemini-client";
 import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
 import { computeBillItemsTotal, normalizeScannedItem } from "@/lib/bill-helpers";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
@@ -22,13 +23,6 @@ const EXTENSION_TO_MIME: Record<string, string> = {
 };
 
 const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
-
-const GEMINI_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-flash-latest",
-  "gemini-3.7-flash",
-  "gemini-3.5-flash",
-];
 
 function badRequest(reason: string) {
   console.error("[POST /api/ai/scan-bill] 400:", reason);
@@ -170,55 +164,20 @@ export async function POST(request: Request) {
       },
     });
 
-    type GeminiApiResponse = {
-      error?: { message?: string; status?: string };
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
+    const geminiResult = await callGeminiWithRetry({
+      requestBody,
+      contextTag: "POST /api/ai/scan-bill",
+    });
 
-    let activeModel = GEMINI_MODELS[0];
-    let geminiData: GeminiApiResponse | null = null;
-    let lastStatus = 502;
-
-    for (const model of GEMINI_MODELS) {
-      activeModel = model;
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-        apiKey,
-      )}`;
-      const geminiRes = await fetch(geminiUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: requestBody,
-      });
-
-      lastStatus = geminiRes.status;
-      geminiData = (await geminiRes.json()) as GeminiApiResponse;
-
-      if (geminiRes.ok) {
-        break;
-      }
-
-      const errMsg =
-        geminiData?.error?.message || `Gemini API returned status ${geminiRes.status}.`;
-      console.error(`[POST /api/ai/scan-bill] ${model} (${geminiRes.status}):`, errMsg);
-
-      if (geminiRes.status !== 404 && geminiRes.status !== 503 && geminiRes.status !== 429) {
-        return jsonError(`Gemini API error: ${errMsg}`, geminiRes.status === 400 ? 400 : 502);
-      }
+    if (!geminiResult.ok) {
+      return jsonError(
+        `Gemini API error: ${geminiResult.error}`,
+        geminiResult.status,
+      );
     }
 
-    if (!geminiData || lastStatus >= 400) {
-      const errMsg =
-        geminiData?.error?.message || `Gemini API returned status ${lastStatus}.`;
-      return jsonError(`Gemini API error: ${errMsg}`, lastStatus === 400 ? 400 : 502);
-    }
-
-    const rawText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) {
-      console.error("[POST /api/ai/scan-bill] Empty Gemini response");
-      return jsonError("Gemini returned an empty extraction response.", 502);
-    }
+    const activeModel = geminiResult.model;
+    const rawText = geminiResult.text;
 
     const parsed = JSON.parse(rawText) as {
       supplierName?: string;

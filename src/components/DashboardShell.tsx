@@ -15,8 +15,10 @@ import {
   X,
 } from "lucide-react";
 import { BillScannerSuppliersPanel } from "@/components/BillScannerSuppliersPanel";
+import { CustomerSaleBillModal } from "@/components/CustomerSaleBillModal";
 import { InventoryManager } from "@/components/InventoryManager";
 import { LedgerSettlementPanel } from "@/components/LedgerSettlementPanel";
+import { QuickCommandBar } from "@/components/QuickCommandBar";
 import { SaleDispatchPanel } from "@/components/SaleDispatchPanel";
 import { ThemeToggle } from "@/components/ThemeProvider";
 import { WorkspaceSettings } from "@/components/WorkspaceSettings";
@@ -42,6 +44,7 @@ export function DashboardShell({
 }: DashboardShellProps) {
   const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
   const [flashToast, setFlashToastState] = useState<FlashToastPayload | null>(null);
+  const [saleScannerOpen, setSaleScannerOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -493,17 +496,42 @@ export function DashboardShell({
 
         {/* Tab Content */}
         {activeTab === "overview" && (
-          <div className="grid gap-6 lg:grid-cols-12">
-            <div className="min-w-0 lg:col-span-5">
-              <SaleDispatchPanel
-                currency={tenant.currency}
-                items={items}
-                categories={categories}
-                currentInventoryValue={metrics.inventoryAssetValue}
-                currentReceivableBalance={metrics.runningReceivableBalance}
-                onOverviewUpdate={onOverviewUpdate}
-              />
-            </div>
+          <div className="space-y-6">
+            <CustomerSaleBillModal
+              open={saleScannerOpen}
+              currency={tenant.currency}
+              items={items}
+              categories={categories}
+              onOverviewUpdate={onOverviewUpdate}
+              onSuccessToast={(message) =>
+                setFlashToastState({ kind: "success", message })
+              }
+              onClose={() => setSaleScannerOpen(false)}
+            />
+
+            <QuickCommandBar
+              currency={tenant.currency}
+              items={items}
+              categories={categories}
+              suppliers={suppliers}
+              onOverviewUpdate={onOverviewUpdate}
+              onSuccessToast={(message) =>
+                setFlashToastState({ kind: "success", message })
+              }
+              onOpenCustomerBillScanner={() => setSaleScannerOpen(true)}
+            />
+
+            <div className="grid gap-6 lg:grid-cols-12">
+              <div className="min-w-0 lg:col-span-5">
+                <SaleDispatchPanel
+                  currency={tenant.currency}
+                  items={items}
+                  categories={categories}
+                  currentInventoryValue={metrics.inventoryAssetValue}
+                  currentReceivableBalance={metrics.runningReceivableBalance}
+                  onOverviewUpdate={onOverviewUpdate}
+                />
+              </div>
 
             <div className="min-w-0 space-y-6 lg:col-span-7">
               {/* Provisioned Categories Quick Strip */}
@@ -655,6 +683,7 @@ export function DashboardShell({
               </div>
             </div>
           </div>
+          </div>
         )}
 
         {activeTab === "inventory" && (
@@ -664,6 +693,7 @@ export function DashboardShell({
             categories={categories}
             items={items}
             suppliers={suppliers}
+            ledger={ledger}
             onOverviewUpdate={onOverviewUpdate}
             onOpenBillScanner={() => setActiveTab("bills")}
           />

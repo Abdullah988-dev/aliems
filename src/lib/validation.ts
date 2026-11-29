@@ -271,6 +271,38 @@ export const updateTenantProfileSchema = z
 
 export const itemIdSchema = idString("itemId");
 
+export const quickCommandSchema = z
+  .object({
+    command: safeText(2, 500, "Command"),
+  })
+  .strict();
+
+export const commitSaleBillSchema = z
+  .object({
+    customerName: optionalSafeText(120),
+    customerPhone: optionalSafeText(30),
+    invoiceNumber: optionalSafeText(40),
+    billDate: optionalSafeText(20),
+    amountPaid: z.number().finite().nonnegative().max(1_000_000_000).optional(),
+    notes: optionalSafeText(240),
+    items: z
+      .array(
+        z
+          .object({
+            matchedItemId: idString("Inventory SKU ID"),
+            quantity: nonNegativeInt("Sold quantity").refine((n) => n >= 1, {
+              message: "Sold quantity must be at least 1.",
+            }),
+            saleUnitPrice: nonNegativeNumber("Unit sale price"),
+            notes: optionalSafeText(180),
+          })
+          .strict(),
+      )
+      .min(1, "At least one sold item is required to record the customer bill.")
+      .max(100, "Too many items in a single customer bill."),
+  })
+  .strict();
+
 export function formatZodError(err: z.ZodError): string {
   const first = err.issues[0];
   return first?.message || "Invalid input provided.";

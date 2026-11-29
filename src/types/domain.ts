@@ -121,6 +121,47 @@ export interface LedgerEntry {
 
 export type CashFlowPeriodType = "weekly" | "monthly" | "custom";
 
+export type QuickCommandIntent = "SALE_DISPATCH" | "SUPPLIER_PAYMENT";
+
+export interface QuickCommandResult {
+  intent: QuickCommandIntent;
+  matchedItemId: string | null;
+  brandOrName: string;
+  category: string;
+  itemTypeOrModel: string;
+  quantity: number;
+  unitPrice: number;
+  totalAmount: number;
+  partyName: string;
+  notes: string;
+  warning: string | null;
+}
+
+export type SaleItemConfidence = "high" | "medium" | "low";
+
+export interface ScannedSaleBillItem {
+  id: string;
+  matchedItemId: string | null;
+  rawItemName: string;
+  brandOrName: string;
+  modelOrType: string;
+  quantity: number;
+  saleUnitPrice: number;
+  lineTotal: number;
+  confidence: SaleItemConfidence;
+}
+
+export interface ScannedSaleBillPayload {
+  customerName: string;
+  customerPhone: string;
+  invoiceNumber: string;
+  billDate: string;
+  items: ScannedSaleBillItem[];
+  grandTotal: number;
+  amountPaid: number;
+  notes: string;
+}
+
 export interface CashFlowLedgerRow {
   date: string;
   thisWeekAmount: number;

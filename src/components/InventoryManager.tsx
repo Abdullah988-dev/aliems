@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Eye,
   Pencil,
   Plus,
   ScanLine,
@@ -13,11 +14,13 @@ import {
   Wallet,
   X,
 } from "lucide-react";
+import { ItemDetailsModal } from "@/components/ItemDetailsModal";
 import { LiquidGlassModal } from "@/components/LiquidGlassModal";
 import { formatCurrency } from "@/lib/format";
 import type {
   Category,
   InventoryItem,
+  LedgerEntry,
   SupplierAccount,
   TenantOverview,
 } from "@/types/domain";
@@ -28,6 +31,7 @@ interface InventoryManagerProps {
   categories: Category[];
   items: InventoryItem[];
   suppliers?: SupplierAccount[];
+  ledger?: LedgerEntry[];
   onOverviewUpdate: (overview: TenantOverview) => void;
   onOpenBillScanner?: () => void;
 }
@@ -61,6 +65,7 @@ export function InventoryManager({
   categories,
   items,
   suppliers = [],
+  ledger = [],
   onOverviewUpdate,
   onOpenBillScanner,
 }: InventoryManagerProps) {
@@ -103,6 +108,8 @@ export function InventoryManager({
 
   // Liquid Glass confirmation modal state for deletion actions
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteAction>(null);
+  // Selected item ID for comprehensive Item Details modal
+  const [detailsItemId, setDetailsItemId] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -350,12 +357,41 @@ export function InventoryManager({
     }
   }
 
+  function openRestockModal(item: InventoryItem) {
+    setModalError(null);
+    setActiveAction({ itemId: item.id, mode: "restock" });
+    setActionQty("5");
+    setActionCost(String(item.unitCostPrice));
+    setActionNotes("");
+  }
+
   const activeItemForModal = activeAction
     ? items.find((i) => i.id === activeAction.itemId) ?? null
     : null;
 
+  const detailsItem = detailsItemId
+    ? items.find((i) => !i.isDeleted && i.id === detailsItemId) ?? null
+    : null;
+
   return (
     <div className="space-y-5">
+      <ItemDetailsModal
+        open={detailsItem !== null}
+        item={detailsItem}
+        category={detailsItem ? categoryMap.get(detailsItem.categoryId) : undefined}
+        currency={currency}
+        ledger={ledger}
+        onRestock={(item) => {
+          setDetailsItemId(null);
+          openRestockModal(item);
+        }}
+        onEdit={(item) => {
+          setDetailsItemId(null);
+          openEditPanel(item);
+        }}
+        onClose={() => setDetailsItemId(null)}
+      />
+
       {/* Liquid Glass Custom Confirmation Modal for Deletions */}
       <LiquidGlassModal
         open={pendingDelete !== null}
@@ -1056,8 +1092,138 @@ export function InventoryManager({
         </div>
       )}
 
-      {/* Inventory Table */}
-      <div className="glass-card min-w-0 overflow-hidden rounded-xl">
+      {/* Mobile Clickable Stock Item Cards (< 768px) */}
+      <div className="space-y-3 md:hidden">
+        {filteredItems.length === 0 ? (
+          <div className="glass-card rounded-xl px-4 py-8 text-center text-xs text-ink-muted">
+            No inventory SKUs match this filter.
+          </div>
+        ) : (
+          filteredItems.map((item) => {
+            const cat = categoryMap.get(item.categoryId);
+            const lowStock = item.qtyOnHand <= item.reorderLevel;
+            const assetValue = item.qtyOnHand * item.unitCostPrice;
+            return (
+              <div
+                key={item.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => setDetailsItemId(item.id)}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    setDetailsItemId(item.id);
+                  }
+                }}
+                className="neu-card-option cursor-pointer rounded-xl p-4 text-left"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="glass-chip font-mono-code tabular-nums rounded-md px-2 py-0.5 text-[11px] font-medium">
+                        {item.sku}
+                      </span>
+                      <span className="text-[11px] text-ink-muted">
+                        {cat?.name || "Uncategorized"}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 break-words text-sm font-semibold text-ink">
+                      {item.name}
+                    </div>
+                    <div className="mt-0.5 text-xs text-ink-muted">
+                      {item.brand ? `${item.brand} · ` : ""}
+                      Supplier: {item.supplierRef}
+                    </div>
+                  </div>
+                  <span
+                    className="glass-subpanel inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-accent"
+                    title="Inspect full item details"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>Details</span>
+                  </span>
+                </div>
+
+                <div className="mt-3 grid grid-cols-3 gap-2 rounded-lg bg-black/5 p-2.5 text-xs dark:bg-white/[0.03]">
+                  <div>
+                    <div className="text-[10px] text-ink-muted">Qty</div>
+                    <div
+                      className={`tabular-nums font-semibold ${
+                        lowStock ? "text-warning" : "text-ink"
+                      }`}
+                    >
+                      {item.qtyOnHand} pcs
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-ink-muted">Unit Cost</div>
+                    <div className="tabular-nums font-medium text-ink">
+                      {formatCurrency(item.unitCostPrice, currency)}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[10px] text-ink-muted">Asset Value</div>
+                    <div className="tabular-nums font-semibold text-ink">
+                      {formatCurrency(assetValue, currency)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2 min-[420px]:grid-cols-4">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openRestockModal(item);
+                    }}
+                    className="neu-btn inline-flex min-h-[44px] items-center justify-center rounded-xl px-2.5 text-xs font-medium text-ink"
+                  >
+                    Restock
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModalError(null);
+                      setActiveAction({ itemId: item.id, mode: "adjust" });
+                      setActionQty("-1");
+                      setActionNotes("");
+                    }}
+                    className="neu-btn inline-flex min-h-[44px] items-center justify-center rounded-xl px-2.5 text-xs font-medium text-ink-secondary"
+                  >
+                    Adjust
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openEditPanel(item);
+                    }}
+                    className="neu-btn inline-flex min-h-[44px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-accent"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPendingDelete({ kind: "item", item });
+                    }}
+                    className="neu-btn-danger inline-flex min-h-[44px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Desktop Inventory Table (>= 768px) */}
+      <div className="glass-card hidden min-w-0 overflow-hidden rounded-xl md:block">
         <div className="table-scroll-container">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
@@ -1093,15 +1259,31 @@ export function InventoryManager({
                   const lowStock = item.qtyOnHand <= item.reorderLevel;
                   const assetValue = item.qtyOnHand * item.unitCostPrice;
                   return (
-                    <tr key={item.id} className="glass-row-hover">
+                    <tr
+                      key={item.id}
+                      tabIndex={0}
+                      onClick={() => setDetailsItemId(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          setDetailsItemId(item.id);
+                        }
+                      }}
+                      title="Click to view full item details"
+                      className="glass-row-hover group cursor-pointer"
+                    >
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="glass-chip font-mono-code tabular-nums rounded-md px-2 py-0.5 text-xs font-medium">
                             {item.sku}
                           </span>
-                          <span className="font-medium text-ink">
+                          <span className="font-medium text-ink group-hover:text-accent">
                             {item.name}
                           </span>
+                          <Eye
+                            className="h-3.5 w-3.5 shrink-0 text-ink-muted opacity-60 transition-opacity group-hover:text-accent group-hover:opacity-100"
+                            aria-hidden="true"
+                          />
                         </div>
                         <div className="mt-0.5 text-xs text-ink-muted">
                           {item.brand ? `${item.brand} · ` : ""}
@@ -1141,12 +1323,9 @@ export function InventoryManager({
                         <div className="inline-flex items-center gap-2 sm:gap-1.5">
                           <button
                             type="button"
-                            onClick={() => {
-                              setModalError(null);
-                              setActiveAction({ itemId: item.id, mode: "restock" });
-                              setActionQty("5");
-                              setActionCost(String(item.unitCostPrice));
-                              setActionNotes("");
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openRestockModal(item);
                             }}
                             className="neu-btn inline-flex min-h-[44px] items-center rounded-xl px-3 text-xs font-medium text-ink sm:min-h-[30px] sm:rounded-lg sm:px-2.5 sm:py-1 sm:text-[11px]"
                           >
@@ -1154,7 +1333,8 @@ export function InventoryManager({
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setModalError(null);
                               setActiveAction({ itemId: item.id, mode: "adjust" });
                               setActionQty("-1");
@@ -1166,7 +1346,10 @@ export function InventoryManager({
                           </button>
                           <button
                             type="button"
-                            onClick={() => openEditPanel(item)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEditPanel(item);
+                            }}
                             className="neu-btn inline-flex min-h-[44px] items-center gap-1 rounded-xl px-3 text-xs font-medium text-accent sm:min-h-[30px] sm:rounded-lg sm:px-2.5 sm:py-1 sm:text-[11px]"
                           >
                             <Pencil className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
@@ -1174,9 +1357,10 @@ export function InventoryManager({
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              setPendingDelete({ kind: "item", item })
-                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingDelete({ kind: "item", item });
+                            }}
                             className="neu-btn-danger inline-flex min-h-[44px] items-center gap-1 rounded-xl px-3 text-xs font-medium sm:min-h-[30px] sm:rounded-lg sm:px-2.5 sm:py-1 sm:text-[11px]"
                           >
                             <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
