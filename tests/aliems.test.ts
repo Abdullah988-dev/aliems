@@ -13,7 +13,13 @@ import { buildSampleScannedBill, computeUpdatedSupplierBalance } from "@/lib/bil
 import { buildWeeklyCashFlowReport } from "@/lib/cashflow-ledger";
 import { MemoryJsonAdapter } from "@/lib/db/memory-json-adapter";
 import { claimIdempotencyGuard } from "@/lib/idempotency";
+import {
+  computeCashBalanceSummary,
+  normalizeExpenseSlipPayload,
+} from "@/lib/expense-helpers";
+import { buildSupplierPaymentPdfDoc } from "@/lib/pdf/supplier-payment-pdf";
 import { buildWeeklyCashFlowPdfDoc } from "@/lib/pdf/weekly-cashflow-ledger";
+import { buildSupplierPaymentReport } from "@/lib/supplier-payment-helpers";
 import {
   computeQuickSalePreview,
   findBestInventoryMatch,
@@ -31,9 +37,11 @@ import {
 } from "@/lib/sanitize";
 import { middleware } from "@/middleware";
 import {
+  archiveWeekCycleSchema,
   cashFlowReportSchema,
   commitSaleBillSchema,
   createItemSchema,
+  createSupplierPaymentSchema,
   deleteCategorySchema,
   loginSchema,
   quickCommandSchema,
@@ -1339,5 +1347,403 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       fingerprintPayload: { itemId: created.item.id, quantity: 1, unitSalePrice: 10500 },
     });
     expect(dupFpGuard.ok).toBe(false);
+  });
+
+  it("tracks Daily Shop Expenses with tenant isolation, AI expense normalization, and exact Remaining Cash (30000 - 10000 = 20000)", async () => {
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    // Unauthenticated /api/expenses and /api/ai/scan-expense blocked with 401
+    expect(
+      (
+        await middleware(
+          new NextRequest("http://localhost:3000/api/expenses", { method: "POST" }),
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await middleware(
+          new NextRequest("http://localhost:3000/api/ai/scan-expense", {
+            method: "POST",
+          }),
+        )
+      ).status,
+    ).toBe(401);
+
+    const shopA = await db.registerTenant({
+      businessName: "Aziz Fan House",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Aziz",
+      email: `aziz_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+    const shopB = await db.registerTenant({
+      businessName: "Other Shop",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Other",
+      email: `otherexp_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+
+    let ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    const catId = ovA!.categories[0].id;
+    const fan = await db.createInventoryItem({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      categoryId: catId,
+      sku: "AZ-FAN-01",
+      name: "AC/DC Ceiling Fan",
+      brand: "Royal",
+      unitCostPrice: 7000,
+      targetSalePrice: 10000,
+      qtyOnHand: 10,
+      reorderLevel: 2,
+    });
+
+    // Record Rs. 30,000 total sales today (3 units @ 10,000)
+    await db.recordSaleDispatch({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      itemId: fan.item.id,
+      quantity: 3,
+      unitSalePrice: 10000,
+      customerName: "Cash Sale",
+    });
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    // Record Rs. 10,000 daily shop expenses today (6000 + 4000)
+    const exp1 = await db.createExpense({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      title: "Bijli Bill & Shop Kharcha",
+      category: "Electricity & Bills",
+      amount: 6000,
+      expenseDate: todayIso,
+      paymentMode: "Cash",
+      source: "Manual",
+    });
+    await db.createExpense({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      title: "Mazdoori & Chai",
+      category: "Staff & Mazdoori",
+      amount: 4000,
+      expenseDate: todayIso,
+      paymentMode: "Cash",
+      source: "AI Command",
+    });
+
+    // Cross-tenant isolation: Shop B cannot see or delete Shop A expenses
+    expect(await db.listExpenses(shopB.tenant.id)).toHaveLength(0);
+    await expect(db.deleteExpense(shopB.tenant.id, exp1.id)).rejects.toThrow(/not found/i);
+
+    // Verify exact Remaining Cash ("Baki Cash"): 30,000 - 10,000 = 20,000
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.expenses).toHaveLength(2);
+    const bakiSummary = computeCashBalanceSummary({
+      ledger: ovA!.ledger,
+      expenses: ovA!.expenses,
+      period: "today",
+    });
+    expect(bakiSummary.totalSales).toBe(30000);
+    expect(bakiSummary.totalExpenses).toBe(10000);
+    expect(bakiSummary.remainingCash).toBe(20000);
+
+    // Duplicate expense key blocked cleanly
+    const expKey = `exp_idem_${Date.now()}`;
+    expect(
+      claimIdempotencyGuard({
+        tenantId: shopA.tenant.id,
+        scope: "expenses:create",
+        idempotencyKey: expKey,
+        fingerprintPayload: { title: "Tea", amount: 500 },
+      }).ok,
+    ).toBe(true);
+    expect(
+      claimIdempotencyGuard({
+        tenantId: shopA.tenant.id,
+        scope: "expenses:create",
+        idempotencyKey: expKey,
+        fingerprintPayload: { title: "Tea", amount: 500 },
+      }).ok,
+    ).toBe(false);
+
+    // AI SHOP_EXPENSE command & AI Expense Slip normalization
+    const parsedExpCmd = normalizeQuickCommandResult({
+      raw: {
+        intent: "SHOP_EXPENSE",
+        brandOrName: "Bijli Bill & Chai Khana",
+        category: "Electricity & Bills",
+        quantity: 1,
+        unitPrice: 2000,
+        totalAmount: 2000,
+        expenseDate: todayIso,
+        paymentMode: "Cash",
+      },
+      rawCommand: "1500 bijli bill aur 500 chai khana ka kharcha",
+      items: ovA!.items,
+      categories: ovA!.categories,
+      suppliers: ovA!.suppliers,
+    });
+    expect(parsedExpCmd.intent).toBe("SHOP_EXPENSE");
+    expect(parsedExpCmd.category).toBe("Electricity & Bills");
+    expect(parsedExpCmd.totalAmount).toBe(2000);
+
+    const slip = normalizeExpenseSlipPayload({
+      vendorOrTitle: "<script>alert(1)</script>Riksha Delivery",
+      category: "riksha kiraya",
+      items: [
+        { description: "Riksha Kiraya", category: "Transport", amount: 800 },
+        { description: "Chai Samosa", category: "Tea", amount: 300 },
+      ],
+    });
+    expect(slip.vendorOrTitle).toBe("alert(1)Riksha Delivery");
+    expect(slip.category).toBe("Transport & Delivery");
+    expect(slip.totalAmount).toBe(1100);
+  });
+
+  it("persists manual supplier payments with zero-auto-delete archiving, tenant isolation & strict Payment-Only PDF", async () => {
+    // Middleware rejects unauthenticated access to new supplier payment & archive endpoints
+    const unauthPayRes = await middleware(
+      new NextRequest("http://localhost:3000/api/supplier-payments"),
+    );
+    expect(unauthPayRes.status).toBe(401);
+
+    const unauthArchRes = await middleware(
+      new NextRequest("http://localhost:3000/api/weekly-cycles/archive", {
+        method: "POST",
+      }),
+    );
+    expect(unauthArchRes.status).toBe(401);
+
+    // Operator role cannot archive weekly cycles or delete supplier payments (403)
+    expect(
+      requireRole(
+        {
+          userId: "u_op",
+          tenantId: "t_1",
+          role: "operator",
+          email: "op@aliems.test",
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        },
+        ["owner"],
+      )?.status,
+    ).toBe(403);
+
+    // Strict Zod schema validation checks
+    expect(
+      createSupplierPaymentSchema.safeParse({
+        partyName: "Manual Party - Usman Fans",
+        amount: 25000,
+        paymentDate: "2026-11-30",
+        paymentMode: "Bank / Online",
+        notes: "Meezan IBFT #884",
+      }).success,
+    ).toBe(true);
+    expect(
+      createSupplierPaymentSchema.safeParse({
+        partyName: "Test Party",
+        amount: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      archiveWeekCycleSchema.safeParse({ customLabel: "Week Close", extraField: true })
+        .success,
+    ).toBe(false);
+
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    const shopA = await db.registerTenant({
+      businessName: "Ali Electronics Flagship",
+      businessType: "electronics",
+      currency: "PKR",
+      fullName: "Owner A",
+      email: `wpay_a_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+    const shopB = await db.registerTenant({
+      businessName: "Competitor Electronics",
+      businessType: "electronics",
+      currency: "PKR",
+      fullName: "Owner B",
+      email: `wpay_b_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+
+    // Also add noise data in Shop A (daily expense, inventory item, customer sale)
+    // to prove the strict Payment-Only PDF never leaks them
+    let ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    const catId = ovA!.categories[0].id;
+    const ledTv = await db.createInventoryItem({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      categoryId: catId,
+      sku: "SECRET-SKU-LED",
+      name: "Secret Inventory LED TV",
+      brand: "Sony",
+      unitCostPrice: 40000,
+      targetSalePrice: 55000,
+      qtyOnHand: 5,
+      reorderLevel: 1,
+    });
+    await db.recordSaleDispatch({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      itemId: ledTv.item.id,
+      quantity: 1,
+      unitSalePrice: 55000,
+      customerName: "Secret Customer Walk-in",
+    });
+    await db.createExpense({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      title: "Secret Bijli Kharcha",
+      category: "Electricity & Bills",
+      amount: 3500,
+      expenseDate: "2026-11-30",
+      paymentMode: "Cash",
+      source: "Manual",
+    });
+
+    // Initial active week cycle provisioned automatically
+    const initialCycles = await db.listWeeklyCycles(shopA.tenant.id);
+    expect(initialCycles.length).toBeGreaterThanOrEqual(1);
+    const cycle1 = initialCycles.find((c) => c.status === "active")!;
+    expect(cycle1).toBeTruthy();
+
+    // Record manual supplier/party payments in Week 1
+    const p1 = await db.createSupplierPayment({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      partyName: "Haier Lahore Depot",
+      amount: 50000,
+      paymentDate: "2026-11-28",
+      paymentMode: "Bank / Online",
+      weekCycleId: cycle1.id,
+      notes: "HBL IBFT #109",
+    });
+    const p2 = await db.createSupplierPayment({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      partyName: "Manual Party - Usman Fans",
+      amount: 15000,
+      paymentDate: "2026-11-29",
+      paymentMode: "Cash",
+      weekCycleId: cycle1.id,
+      notes: "Counter cash",
+    });
+
+    // Cross-tenant isolation: Shop B cannot see, delete, or archive Shop A records
+    expect(await db.listSupplierPayments(shopB.tenant.id)).toHaveLength(0);
+    await expect(
+      db.deleteSupplierPayment(shopB.tenant.id, p1.id),
+    ).rejects.toThrow(/not found/i);
+    await expect(
+      db.archiveWeeklyCycle({
+        tenantId: shopB.tenant.id,
+        userId: shopB.user.id,
+        weekCycleId: cycle1.id,
+      }),
+    ).rejects.toThrow(/not found|no active/i);
+
+    // Owner manually archives Week 1 -> ZERO DELETE, Week 1 archived + fresh active Week 2 opened
+    const archiveRes = await db.archiveWeeklyCycle({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      weekCycleId: cycle1.id,
+      customLabel: "Week: 23 Nov – 29 Nov 2026",
+    });
+    expect(archiveRes.archivedCycle.status).toBe("archived");
+    expect(archiveRes.archivedCycle.label).toBe("Week: 23 Nov – 29 Nov 2026");
+    expect(archiveRes.archivedPaymentsCount).toBe(2);
+    expect(archiveRes.nextActiveCycle.status).toBe("active");
+    expect(archiveRes.nextActiveCycle.id).not.toBe(cycle1.id);
+
+    // Add a new payment to the fresh active Week 2
+    const p3 = await db.createSupplierPayment({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      partyName: "Haier Lahore Depot",
+      amount: 20000,
+      paymentDate: "2026-11-30",
+      paymentMode: "Cash",
+      weekCycleId: archiveRes.nextActiveCycle.id,
+      notes: "Week 2 advance",
+    });
+    expect(p3.archived).toBe(false);
+
+    // Both archived Week 1 (with p1 & p2 preserved) and active Week 2 (with p3) remain permanently saved
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.supplierPayments).toHaveLength(3);
+    expect(
+      ovA!.supplierPayments.filter((p) => p.weekCycleId === cycle1.id && p.archived),
+    ).toHaveLength(2);
+
+    // Strict Payment-Only Report filtering by Archived Week 1 + specific Party Name
+    const filteredPartyReport = buildSupplierPaymentReport({
+      shopName: ovA!.tenant.businessName,
+      currency: ovA!.tenant.currency,
+      supplierPayments: ovA!.supplierPayments,
+      weeklyCycles: ovA!.weeklyCycles,
+      cycleSelector: cycle1.id,
+      partyQuery: "Usman",
+    });
+    expect(filteredPartyReport.rows).toHaveLength(1);
+    expect(filteredPartyReport.rows[0].partyName).toBe("Manual Party - Usman Fans");
+    expect(filteredPartyReport.totalAmountPaid).toBe(15000);
+
+    // Strict Payment-Only Report filtering by Custom Date Range across all weeks for "Haier"
+    const customHaierReport = buildSupplierPaymentReport({
+      shopName: ovA!.tenant.businessName,
+      currency: ovA!.tenant.currency,
+      supplierPayments: ovA!.supplierPayments,
+      weeklyCycles: ovA!.weeklyCycles,
+      cycleSelector: "CUSTOM",
+      partyQuery: "Haier",
+      customStartDate: "2026-11-28",
+      customEndDate: "2026-11-30",
+    });
+    expect(customHaierReport.rows).toHaveLength(2);
+    expect(customHaierReport.totalAmountPaid).toBe(70000);
+
+    // Verify AE Payment-Only PDF output strictly includes outgoing supplier payments ONLY
+    // and strictly excludes expenses, customer sales, and inventory stock items
+    const pdfDoc = buildSupplierPaymentPdfDoc(customHaierReport);
+    const pdfRaw = pdfDoc.output("datauristring");
+    expect(pdfRaw).toContain("data:application/pdf");
+    const pdfBytesText = Buffer.from(pdfDoc.output("arraybuffer")).toString("latin1");
+    expect(pdfBytesText).toContain("Haier Lahore Depot");
+    expect(pdfBytesText).toContain("70,000");
+    expect(pdfBytesText).not.toContain("Secret Bijli Kharcha");
+    expect(pdfBytesText).not.toContain("Secret Customer Walk-in");
+    expect(pdfBytesText).not.toContain("Secret Inventory LED TV");
+
+    // Idempotency guard blocks duplicate supplier payment and duplicate archive submissions
+    const spKey = `spay_idem_${Date.now()}`;
+    expect(
+      claimIdempotencyGuard({
+        tenantId: shopA.tenant.id,
+        scope: "supplier-payments:create",
+        idempotencyKey: spKey,
+        fingerprintPayload: { partyName: "Haier", amount: 5000 },
+      }).ok,
+    ).toBe(true);
+    expect(
+      claimIdempotencyGuard({
+        tenantId: shopA.tenant.id,
+        scope: "supplier-payments:create",
+        idempotencyKey: spKey,
+        fingerprintPayload: { partyName: "Haier", amount: 5000 },
+      }).ok,
+    ).toBe(false);
   });
 });

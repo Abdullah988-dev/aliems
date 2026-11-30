@@ -169,7 +169,7 @@ export async function middleware(request: NextRequest) {
   }
 
   // 5. Protected frontend route guards: prevent direct URL bypass across all operational routes
-  const protectedRoutes = ["/dashboard", "/inventory", "/ledger", "/add-item", "/edit-item"];
+  const protectedRoutes = ["/dashboard", "/expenses", "/inventory", "/ledger", "/add-item", "/edit-item"];
   const isProtectedRoute = protectedRoutes.some(
     (route) => pathname === route || pathname.startsWith(`${route}/`),
   );

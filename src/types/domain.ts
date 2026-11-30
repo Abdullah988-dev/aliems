@@ -121,7 +121,103 @@ export interface LedgerEntry {
 
 export type CashFlowPeriodType = "weekly" | "monthly" | "custom";
 
-export type QuickCommandIntent = "SALE_DISPATCH" | "SUPPLIER_PAYMENT";
+export type QuickCommandIntent =
+  | "SALE_DISPATCH"
+  | "SUPPLIER_PAYMENT"
+  | "SHOP_EXPENSE";
+
+export type ExpenseCategory =
+  | "Tea & Food"
+  | "Electricity & Bills"
+  | "Shop Rent"
+  | "Transport & Delivery"
+  | "Staff & Mazdoori"
+  | "Maintenance"
+  | "Other";
+
+export type ExpensePaymentMode = "Cash" | "Online";
+
+export type ExpenseSource = "Manual" | "AI Command" | "AI Slip Scanner";
+
+export type SupplierPaymentMode = "Cash" | "Bank / Online";
+
+export type WeeklyCycleStatus = "active" | "archived";
+
+export interface WeeklyCycle {
+  id: string;
+  tenantId: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  status: WeeklyCycleStatus;
+  archivedAt?: string;
+  archivedByUserId?: string;
+  createdAt: string;
+}
+
+export interface SupplierPaymentEntry {
+  id: string;
+  tenantId: string;
+  partyName: string;
+  amount: number;
+  paymentDate: string;
+  paymentMode: SupplierPaymentMode;
+  notes?: string;
+  weekCycleId: string;
+  archived: boolean;
+  createdByUserId: string;
+  createdAt: string;
+}
+
+export interface SupplierPaymentPdfRow {
+  date: string;
+  partyName: string;
+  paymentMode: SupplierPaymentMode;
+  notes: string;
+  amount: number;
+}
+
+export interface SupplierPaymentPdfReportData {
+  shopName: string;
+  currency: string;
+  periodLabel: string;
+  printDate: string;
+  partyFilterLabel: string;
+  cycleStatus: "active" | "archived" | "custom";
+  rows: SupplierPaymentPdfRow[];
+  totalAmountPaid: number;
+}
+
+export interface ShopExpense {
+  id: string;
+  tenantId: string;
+  title: string;
+  category: ExpenseCategory;
+  amount: number;
+  expenseDate: string;
+  paymentMode: ExpensePaymentMode;
+  source: ExpenseSource;
+  notes?: string;
+  createdByUserId: string;
+  createdAt: string;
+}
+
+export interface ScannedExpenseSlipItem {
+  id: string;
+  description: string;
+  category: ExpenseCategory;
+  amount: number;
+}
+
+export interface ScannedExpenseSlipPayload {
+  vendorOrTitle: string;
+  category: ExpenseCategory;
+  expenseDate: string;
+  items: ScannedExpenseSlipItem[];
+  totalAmount: number;
+  paymentMode: ExpensePaymentMode;
+  notes: string;
+}
 
 export interface QuickCommandResult {
   intent: QuickCommandIntent;
@@ -135,6 +231,8 @@ export interface QuickCommandResult {
   partyName: string;
   notes: string;
   warning: string | null;
+  expenseDate?: string;
+  paymentMode?: ExpensePaymentMode;
 }
 
 export type SaleItemConfidence = "high" | "medium" | "low";
@@ -239,4 +337,7 @@ export interface TenantOverview {
   suppliers: SupplierAccount[];
   ledger: LedgerEntry[];
   settlements: WeeklySettlement[];
+  expenses: ShopExpense[];
+  weeklyCycles: WeeklyCycle[];
+  supplierPayments: SupplierPaymentEntry[];
 }

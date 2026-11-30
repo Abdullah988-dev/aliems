@@ -12,10 +12,13 @@ import {
 } from "@/lib/accounting";
 import type {
   AdjustStockInput,
+  ArchiveWeeklyCycleInput,
   CommitScannedBillInput,
   CommitScannedBillResult,
   CreateCategoryInput,
+  CreateExpenseInput,
   CreateItemInput,
+  CreateSupplierPaymentInput,
   DatabaseAdapter,
   RecordSaleInput,
   RecordSettlementInput,
@@ -28,14 +31,18 @@ import type {
 import { computeUpdatedSupplierBalance, normalizeScannedItem } from "@/lib/bill-helpers";
 import { buildDemoSeedDataset } from "@/lib/db/seed";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
+import { getMondayToSundayCycleBounds } from "@/lib/supplier-payment-helpers";
 import type {
   Category,
   InventoryItem,
   LedgerEntry,
+  ShopExpense,
   SupplierAccount,
+  SupplierPaymentEntry,
   Tenant,
   TenantOverview,
   User,
+  WeeklyCycle,
   WeeklySettlement,
 } from "@/types/domain";
 
@@ -168,6 +175,22 @@ export class MongoAdapter implements DatabaseAdapter {
         ),
         db.collection("ledger").createIndex({ tenantId: 1, createdAt: -1 }),
         db.collection("settlements").createIndex({ tenantId: 1, createdAt: -1 }),
+        db.collection("expenses").createIndex({ tenantId: 1, id: 1 }, { unique: true }),
+        db
+          .collection("expenses")
+          .createIndex({ tenantId: 1, expenseDate: -1, createdAt: -1 }),
+        db
+          .collection("weekly_cycles")
+          .createIndex({ tenantId: 1, id: 1 }, { unique: true }),
+        db
+          .collection("weekly_cycles")
+          .createIndex({ tenantId: 1, status: 1, createdAt: -1 }),
+        db
+          .collection("supplier_payments")
+          .createIndex({ tenantId: 1, id: 1 }, { unique: true }),
+        db
+          .collection("supplier_payments")
+          .createIndex({ tenantId: 1, weekCycleId: 1, paymentDate: -1 }),
       ]);
 
       try {
@@ -435,7 +458,19 @@ export class MongoAdapter implements DatabaseAdapter {
 
   async getTenantOverview(tenantId: string, userId: string): Promise<TenantOverview | null> {
     const db = await this.getDb();
-    const [tenant, user, categories, rawItems, suppliers, ledger, settlements] = await Promise.all([
+    await this.ensureActiveWeeklyCycleMongo(db, tenantId);
+    const [
+      tenant,
+      user,
+      categories,
+      rawItems,
+      suppliers,
+      ledger,
+      settlements,
+      expenses,
+      weeklyCycles,
+      supplierPayments,
+    ] = await Promise.all([
       this.findTenantById(tenantId),
       this.findUserById(tenantId, userId),
       db
@@ -463,6 +498,21 @@ export class MongoAdapter implements DatabaseAdapter {
         .find({ tenantId }, { projection: { _id: 0 } })
         .sort({ createdAt: -1 })
         .toArray(),
+      db
+        .collection<ShopExpense>("expenses")
+        .find({ tenantId }, { projection: { _id: 0 } })
+        .sort({ expenseDate: -1, createdAt: -1 })
+        .toArray(),
+      db
+        .collection<WeeklyCycle>("weekly_cycles")
+        .find({ tenantId }, { projection: { _id: 0 } })
+        .sort({ createdAt: -1 })
+        .toArray(),
+      db
+        .collection<SupplierPaymentEntry>("supplier_payments")
+        .find({ tenantId }, { projection: { _id: 0 } })
+        .sort({ paymentDate: -1, createdAt: -1 })
+        .toArray(),
     ]);
 
     if (!tenant || !user) return null;
@@ -482,7 +532,31 @@ export class MongoAdapter implements DatabaseAdapter {
       suppliers,
       ledger,
       settlements,
+      expenses,
+      weeklyCycles,
+      supplierPayments,
     };
+  }
+
+  private async ensureActiveWeeklyCycleMongo(db: Db, tenantId: string): Promise<WeeklyCycle> {
+    const cleanTenantId = String(tenantId);
+    const active = await db
+      .collection<WeeklyCycle>("weekly_cycles")
+      .findOne({ tenantId: cleanTenantId, status: "active" }, { projection: { _id: 0 } });
+    if (active) return active;
+
+    const bounds = getMondayToSundayCycleBounds();
+    const cycle: WeeklyCycle = {
+      id: newId("wkc"),
+      tenantId: cleanTenantId,
+      label: bounds.label,
+      startDate: bounds.startDate,
+      endDate: bounds.endDate,
+      status: "active",
+      createdAt: new Date().toISOString(),
+    };
+    await db.collection("weekly_cycles").insertOne({ ...cycle });
+    return cycle;
   }
 
   async createCategory(input: CreateCategoryInput): Promise<Category> {
@@ -1533,6 +1607,216 @@ export class MongoAdapter implements DatabaseAdapter {
       createdCategoriesCount,
       billTotal,
       supplier,
+    };
+  }
+
+  async listExpenses(tenantId: string): Promise<ShopExpense[]> {
+    const db = await this.getDb();
+    return db
+      .collection<ShopExpense>("expenses")
+      .find({ tenantId: String(tenantId) }, { projection: { _id: 0 } })
+      .sort({ expenseDate: -1, createdAt: -1 })
+      .toArray();
+  }
+
+  async createExpense(input: CreateExpenseInput): Promise<ShopExpense> {
+    const db = await this.getDb();
+    const title = input.title.trim();
+    if (!title) throw new Error("Expense title is required.");
+    const amount = roundMoney(input.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Expense amount must be greater than zero.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const expenseDate =
+      input.expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(input.expenseDate)
+        ? input.expenseDate
+        : nowIso.slice(0, 10);
+
+    const expense: ShopExpense = {
+      id: newId("exp"),
+      tenantId: String(input.tenantId),
+      title,
+      category: input.category,
+      amount,
+      expenseDate,
+      paymentMode: input.paymentMode,
+      source: input.source,
+      notes: input.notes?.trim() || undefined,
+      createdByUserId: String(input.userId),
+      createdAt: nowIso,
+    };
+
+    await db.collection("expenses").insertOne({ ...expense });
+    return expense;
+  }
+
+  async deleteExpense(tenantId: string, expenseId: string): Promise<void> {
+    const db = await this.getDb();
+    const res = await db
+      .collection("expenses")
+      .deleteOne({ tenantId: String(tenantId), id: String(expenseId) });
+    if (res.deletedCount === 0) {
+      throw new Error("Expense record not found in this workspace.");
+    }
+  }
+
+  async listWeeklyCycles(tenantId: string): Promise<WeeklyCycle[]> {
+    const db = await this.getDb();
+    await this.ensureActiveWeeklyCycleMongo(db, tenantId);
+    return db
+      .collection<WeeklyCycle>("weekly_cycles")
+      .find({ tenantId: String(tenantId) }, { projection: { _id: 0 } })
+      .sort({ createdAt: -1 })
+      .toArray();
+  }
+
+  async listSupplierPayments(tenantId: string): Promise<SupplierPaymentEntry[]> {
+    const db = await this.getDb();
+    return db
+      .collection<SupplierPaymentEntry>("supplier_payments")
+      .find({ tenantId: String(tenantId) }, { projection: { _id: 0 } })
+      .sort({ paymentDate: -1, createdAt: -1 })
+      .toArray();
+  }
+
+  async createSupplierPayment(
+    input: CreateSupplierPaymentInput,
+  ): Promise<SupplierPaymentEntry> {
+    const db = await this.getDb();
+    const partyName = input.partyName.trim();
+    if (!partyName) {
+      throw new Error("Supplier / Party name is required.");
+    }
+    const amount = roundMoney(input.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Payment amount must be greater than zero.");
+    }
+
+    const activeCycle = await this.ensureActiveWeeklyCycleMongo(db, input.tenantId);
+    let targetCycle = activeCycle;
+    if (input.weekCycleId) {
+      const requested = await db
+        .collection<WeeklyCycle>("weekly_cycles")
+        .findOne(
+          { tenantId: String(input.tenantId), id: String(input.weekCycleId) },
+          { projection: { _id: 0 } },
+        );
+      if (!requested) {
+        throw new Error("Selected weekly cycle does not exist in this workspace.");
+      }
+      targetCycle = requested;
+    }
+
+    const nowIso = new Date().toISOString();
+    const paymentDate =
+      input.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate)
+        ? input.paymentDate
+        : nowIso.slice(0, 10);
+
+    const entry: SupplierPaymentEntry = {
+      id: newId("spay"),
+      tenantId: String(input.tenantId),
+      partyName,
+      amount,
+      paymentDate,
+      paymentMode: input.paymentMode === "Bank / Online" ? "Bank / Online" : "Cash",
+      notes: input.notes?.trim() || undefined,
+      weekCycleId: targetCycle.id,
+      archived: targetCycle.status === "archived",
+      createdByUserId: String(input.userId),
+      createdAt: nowIso,
+    };
+
+    await db.collection("supplier_payments").insertOne({ ...entry });
+    return entry;
+  }
+
+  async deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void> {
+    const db = await this.getDb();
+    const res = await db
+      .collection("supplier_payments")
+      .deleteOne({ tenantId: String(tenantId), id: String(paymentId) });
+    if (res.deletedCount === 0) {
+      throw new Error("Supplier payment record not found in this workspace.");
+    }
+  }
+
+  async archiveWeeklyCycle(input: ArchiveWeeklyCycleInput): Promise<{
+    archivedCycle: WeeklyCycle;
+    nextActiveCycle: WeeklyCycle;
+    archivedPaymentsCount: number;
+  }> {
+    const db = await this.getDb();
+    const activeCycle = await this.ensureActiveWeeklyCycleMongo(db, input.tenantId);
+
+    const targetCycleId = input.weekCycleId || activeCycle.id;
+    const cycle = await db
+      .collection<WeeklyCycle>("weekly_cycles")
+      .findOne(
+        { tenantId: String(input.tenantId), id: String(targetCycleId) },
+        { projection: { _id: 0 } },
+      );
+
+    if (!cycle) {
+      throw new Error("Weekly cycle not found in this workspace.");
+    }
+    if (cycle.status === "archived") {
+      throw new Error("This week is already archived.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const finalLabel = input.customLabel?.trim() || cycle.label;
+
+    await db.collection("weekly_cycles").updateOne(
+      { tenantId: String(input.tenantId), id: cycle.id },
+      {
+        $set: {
+          label: finalLabel,
+          status: "archived",
+          archivedAt: nowIso,
+          archivedByUserId: String(input.userId),
+        },
+      },
+    );
+
+    const payRes = await db.collection("supplier_payments").updateMany(
+      { tenantId: String(input.tenantId), weekCycleId: cycle.id },
+      { $set: { archived: true } },
+    );
+
+    // Zero auto-delete: past records stay intact, and a fresh active weekly view is opened immediately
+    const existingCyclesCount = await db
+      .collection("weekly_cycles")
+      .countDocuments({ tenantId: String(input.tenantId) });
+    const bounds = getMondayToSundayCycleBounds();
+    const nextLabel =
+      bounds.label === finalLabel
+        ? `${bounds.label} · Batch ${existingCyclesCount + 1}`
+        : bounds.label;
+
+    const nextActiveCycle: WeeklyCycle = {
+      id: newId("wkc"),
+      tenantId: String(input.tenantId),
+      label: nextLabel,
+      startDate: bounds.startDate,
+      endDate: bounds.endDate,
+      status: "active",
+      createdAt: new Date(Date.now() + 1).toISOString(),
+    };
+    await db.collection("weekly_cycles").insertOne({ ...nextActiveCycle });
+
+    return {
+      archivedCycle: {
+        ...cycle,
+        label: finalLabel,
+        status: "archived",
+        archivedAt: nowIso,
+        archivedByUserId: input.userId,
+      },
+      nextActiveCycle,
+      archivedPaymentsCount: payRes.modifiedCount,
     };
   }
 }

@@ -12,10 +12,16 @@ import {
   X,
 } from "lucide-react";
 import { getCurrentWeekLabel } from "@/lib/accounting";
+import {
+  EXPENSE_CATEGORIES,
+  normalizeExpenseCategory,
+} from "@/lib/expense-helpers";
 import { formatCurrency, formatSignedCurrency } from "@/lib/format";
 import { computeQuickSalePreview } from "@/lib/quick-command-helpers";
 import type {
   Category,
+  ExpenseCategory,
+  ExpensePaymentMode,
   InventoryItem,
   QuickCommandResult,
   SupplierAccount,
@@ -31,6 +37,7 @@ interface QuickCommandBarProps {
   onOverviewUpdate: (overview: TenantOverview) => void;
   onSuccessToast?: (message: string) => void;
   onOpenCustomerBillScanner?: () => void;
+  onOpenExpenseSlipScanner?: () => void;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -68,8 +75,9 @@ type SpeechRecognitionConstructor = new () => SpeechRecognitionInstanceLike;
 
 const EXAMPLE_PLACEHOLDERS = [
   'e.g., "mene royal fan ac/dc ceiling 10000 ka sell kia ha"',
+  'e.g., "1500 bijli bill aur 500 chai khana ka kharcha"',
   'e.g., "2 SuperAsia 770 washing machine 14500 ki bechi hain"',
-  'e.g., "1 Haier 1.5 ton inverter AC 148000 ka Bilal ko becha"',
+  'e.g., "2000 mazdoori aur riksha kiraya diya"',
 ];
 
 export function QuickCommandBar({
@@ -80,6 +88,7 @@ export function QuickCommandBar({
   onOverviewUpdate,
   onSuccessToast,
   onOpenCustomerBillScanner,
+  onOpenExpenseSlipScanner,
 }: QuickCommandBarProps) {
   const [command, setCommand] = useState("");
   const [placeholderIdx, setPlaceholderIdx] = useState(0);
@@ -100,6 +109,14 @@ export function QuickCommandBar({
   const [notesInput, setNotesInput] = useState("");
   const [paymentMethod, setPaymentMethod] =
     useState<WeeklySettlement["settlementMethod"]>("cash_handover");
+  const [expenseTitleInput, setExpenseTitleInput] = useState("");
+  const [expenseCategoryInput, setExpenseCategoryInput] =
+    useState<ExpenseCategory>("Other");
+  const [expenseDateInput, setExpenseDateInput] = useState(() =>
+    new Date().toISOString().slice(0, 10),
+  );
+  const [expensePaymentMode, setExpensePaymentMode] =
+    useState<ExpensePaymentMode>("Cash");
 
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
 
@@ -139,6 +156,12 @@ export function QuickCommandBar({
     setPartyNameInput(next.partyName || "");
     setNotesInput(next.notes || "");
     setPaymentMethod("cash_handover");
+    setExpenseTitleInput(next.brandOrName || "Daily Shop Expense");
+    setExpenseCategoryInput(normalizeExpenseCategory(next.category));
+    setExpenseDateInput(
+      next.expenseDate || new Date().toISOString().slice(0, 10),
+    );
+    setExpensePaymentMode(next.paymentMode || "Cash");
   }
 
   function handleToggleVoice() {
@@ -261,7 +284,8 @@ export function QuickCommandBar({
     [matchedItem, validQty, validUnitPrice],
   );
 
-  const isSaleIntent = preview?.intent !== "SUPPLIER_PAYMENT";
+  const isSaleIntent = preview?.intent === "SALE_DISPATCH";
+  const isExpenseIntent = preview?.intent === "SHOP_EXPENSE";
 
   async function handleConfirmCommit(e: React.FormEvent) {
     e.preventDefault();
@@ -272,6 +296,59 @@ export function QuickCommandBar({
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `qcmd_${Date.now()}`;
+
+    if (isExpenseIntent) {
+      const expenseAmt =
+        validUnitPrice > 0
+          ? Math.round((validQty || 1) * validUnitPrice * 100) / 100
+          : 0;
+      if (!expenseTitleInput.trim()) {
+        setError("Enter an expense title before saving.");
+        return;
+      }
+      if (expenseAmt <= 0) {
+        setError("Enter a valid expense amount greater than zero.");
+        return;
+      }
+
+      setCommitting(true);
+      try {
+        const res = await fetch("/api/expenses", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify({
+            title: expenseTitleInput.trim(),
+            category: expenseCategoryInput,
+            amount: expenseAmt,
+            expenseDate: expenseDateInput,
+            paymentMode: expensePaymentMode,
+            source: "AI Command",
+            notes: notesInput.trim() || undefined,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.overview) {
+          throw new Error(data.error || "Failed to save shop expense.");
+        }
+
+        onOverviewUpdate(data.overview as TenantOverview);
+        const msg = `Saved expense "${expenseTitleInput.trim()}" (${formatCurrency(expenseAmt, currency)}) under ${expenseCategoryInput}.`;
+        setPreview(null);
+        setCommand("");
+        setLocalSuccess(msg);
+        onSuccessToast?.(msg);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to save shop expense.",
+        );
+      } finally {
+        setCommitting(false);
+      }
+      return;
+    }
 
     if (isSaleIntent) {
       if (!matchedItem) {
@@ -392,6 +469,16 @@ export function QuickCommandBar({
             >
               <Camera className="h-3.5 w-3.5 shrink-0" />
               <span>Scan Customer Bill</span>
+            </button>
+          ) : null}
+          {onOpenExpenseSlipScanner ? (
+            <button
+              type="button"
+              onClick={onOpenExpenseSlipScanner}
+              className="neu-btn inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-ink sm:min-h-[32px]"
+            >
+              <Camera className="h-3.5 w-3.5 shrink-0 text-accent" />
+              <span>Scan Expense Slip</span>
             </button>
           ) : null}
 
@@ -523,7 +610,11 @@ export function QuickCommandBar({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="neu-pill-active rounded-md px-2.5 py-0.5 text-[11px] font-semibold">
-                {isSaleIntent ? "AI Sale Preview" : "AI Supplier Payment Preview"}
+                {isExpenseIntent
+                  ? "AI Expense Preview"
+                  : isSaleIntent
+                    ? "AI Sale Preview"
+                    : "AI Supplier Payment Preview"}
               </span>
               {preview.itemTypeOrModel ? (
                 <span className="glass-chip rounded-md px-2.5 py-0.5 text-[11px] font-medium">
@@ -556,7 +647,92 @@ export function QuickCommandBar({
             </div>
           ) : null}
 
-          {isSaleIntent ? (
+          {isExpenseIntent ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Expense Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={expenseTitleInput}
+                  onChange={(e) => setExpenseTitleInput(e.target.value)}
+                  className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Category
+                </label>
+                <select
+                  value={expenseCategoryInput}
+                  onChange={(e) =>
+                    setExpenseCategoryInput(e.target.value as ExpenseCategory)
+                  }
+                  className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
+                >
+                  {EXPENSE_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Amount ({currency})
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step="any"
+                  required
+                  value={unitPriceInput}
+                  onChange={(e) => setUnitPriceInput(e.target.value)}
+                  className="neu-input tabular-nums min-h-[42px] w-full rounded-lg px-3 text-sm sm:h-10"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Expense Date
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={expenseDateInput}
+                  onChange={(e) => setExpenseDateInput(e.target.value)}
+                  className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Payment Mode
+                </label>
+                <select
+                  value={expensePaymentMode}
+                  onChange={(e) =>
+                    setExpensePaymentMode(e.target.value as ExpensePaymentMode)
+                  }
+                  className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
+                >
+                  <option value="Cash">Cash</option>
+                  <option value="Online">Online</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Notes
+                </label>
+                <input
+                  type="text"
+                  value={notesInput}
+                  onChange={(e) => setNotesInput(e.target.value)}
+                  className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
+                />
+              </div>
+            </div>
+          ) : isSaleIntent ? (
             <>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="sm:col-span-2">
@@ -763,6 +939,8 @@ export function QuickCommandBar({
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   <span>Recording...</span>
                 </>
+              ) : isExpenseIntent ? (
+                "Confirm & Save Expense"
               ) : isSaleIntent ? (
                 "Confirm & Record Sale"
               ) : (

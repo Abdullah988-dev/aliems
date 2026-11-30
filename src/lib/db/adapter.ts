@@ -1,13 +1,20 @@
 import type {
   BusinessType,
   Category,
+  ExpenseCategory,
+  ExpensePaymentMode,
+  ExpenseSource,
   InventoryItem,
   LedgerEntry,
   ScannedBillItem,
+  ShopExpense,
   SupplierAccount,
+  SupplierPaymentEntry,
+  SupplierPaymentMode,
   Tenant,
   TenantOverview,
   User,
+  WeeklyCycle,
   WeeklySettlement,
 } from "@/types/domain";
 
@@ -137,6 +144,36 @@ export interface UpdateTenantProfileInput {
   provisionPresetCategories?: boolean;
 }
 
+export interface CreateExpenseInput {
+  tenantId: string;
+  userId: string;
+  title: string;
+  category: ExpenseCategory;
+  amount: number;
+  expenseDate?: string;
+  paymentMode: ExpensePaymentMode;
+  source: ExpenseSource;
+  notes?: string;
+}
+
+export interface CreateSupplierPaymentInput {
+  tenantId: string;
+  userId: string;
+  partyName: string;
+  amount: number;
+  paymentDate?: string;
+  paymentMode: SupplierPaymentMode;
+  weekCycleId?: string;
+  notes?: string;
+}
+
+export interface ArchiveWeeklyCycleInput {
+  tenantId: string;
+  userId: string;
+  weekCycleId?: string;
+  customLabel?: string;
+}
+
 export interface DatabaseAdapter {
   readonly mode: StorageMode;
 
@@ -208,4 +245,18 @@ export interface DatabaseAdapter {
   }>;
 
   commitScannedBill(input: CommitScannedBillInput): Promise<CommitScannedBillResult>;
+
+  listExpenses(tenantId: string): Promise<ShopExpense[]>;
+  createExpense(input: CreateExpenseInput): Promise<ShopExpense>;
+  deleteExpense(tenantId: string, expenseId: string): Promise<void>;
+
+  listWeeklyCycles(tenantId: string): Promise<WeeklyCycle[]>;
+  listSupplierPayments(tenantId: string): Promise<SupplierPaymentEntry[]>;
+  createSupplierPayment(input: CreateSupplierPaymentInput): Promise<SupplierPaymentEntry>;
+  deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void>;
+  archiveWeeklyCycle(input: ArchiveWeeklyCycleInput): Promise<{
+    archivedCycle: WeeklyCycle;
+    nextActiveCycle: WeeklyCycle;
+    archivedPaymentsCount: number;
+  }>;
 }

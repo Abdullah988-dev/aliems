@@ -39,7 +39,7 @@ function formatSlashDate(isoDate: string): string {
  * Draw the circular AE monogram emblem in the top-left corner,
  * modeled directly after the reference serif monogram badge.
  */
-function drawAeCircularMonogram(doc: jsPDF, cx: number, cy: number) {
+export function drawAeCircularMonogram(doc: jsPDF, cx: number, cy: number) {
   // Interlocked classic serif AE initials in center
   doc.setTextColor(...INK);
   doc.setFont("times", "bold");
@@ -92,7 +92,7 @@ function drawAeCircularMonogram(doc: jsPDF, cx: number, cy: number) {
  * Draw the tiled diagonal watermark grid ("ALI ELECTRONIC") across the full A4 page,
  * rendered behind table content just like the reference ledger.
  */
-function drawTiledWatermarks(doc: jsPDF, watermarkText: string) {
+export function drawTiledWatermarks(doc: jsPDF, watermarkText: string) {
   doc.setGState(new GState({ opacity: 0.08 }));
   doc.setTextColor(...WATERMARK_COLOR);
   doc.setFont("helvetica", "bold");

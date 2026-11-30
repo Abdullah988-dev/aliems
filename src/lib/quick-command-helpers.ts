@@ -1,7 +1,9 @@
 import { roundMoney } from "@/lib/accounting";
+import { normalizeExpenseCategory } from "@/lib/expense-helpers";
 import { sanitizePlainText } from "@/lib/sanitize";
 import type {
   Category,
+  ExpensePaymentMode,
   InventoryItem,
   QuickCommandIntent,
   QuickCommandResult,
@@ -87,6 +89,8 @@ export function normalizeQuickCommandResult(params: {
     partyName?: string | null;
     notes?: string | null;
     warning?: string | null;
+    expenseDate?: string | null;
+    paymentMode?: string | null;
   };
   rawCommand: string;
   items: InventoryItem[];
@@ -95,7 +99,11 @@ export function normalizeQuickCommandResult(params: {
 }): QuickCommandResult {
   const { raw, rawCommand, items, categories, suppliers } = params;
   const intent: QuickCommandIntent =
-    raw.intent === "SUPPLIER_PAYMENT" ? "SUPPLIER_PAYMENT" : "SALE_DISPATCH";
+    raw.intent === "SHOP_EXPENSE"
+      ? "SHOP_EXPENSE"
+      : raw.intent === "SUPPLIER_PAYMENT"
+        ? "SUPPLIER_PAYMENT"
+        : "SALE_DISPATCH";
 
   const activeItems = items.filter((item) => !item.isDeleted);
   const categoryMap = new Map(categories.map((c) => [c.id, c.name]));
@@ -133,34 +141,50 @@ export function normalizeQuickCommandResult(params: {
         rawCommand,
       ]);
     }
-  } else if (partyName) {
-    const lowerParty = partyName.toLowerCase();
-    const matchedSupplier = suppliers.find(
-      (s) =>
-        s.supplierNameLower === lowerParty ||
-        s.supplierNameLower.includes(lowerParty) ||
-        lowerParty.includes(s.supplierNameLower),
-    );
-    if (matchedSupplier) {
-      partyName = matchedSupplier.supplierName;
+    } else if (partyName) {
+      const lowerParty = partyName.toLowerCase();
+      const matchedSupplier = suppliers.find(
+        (s) =>
+          s.supplierNameLower === lowerParty ||
+          s.supplierNameLower.includes(lowerParty) ||
+          lowerParty.includes(s.supplierNameLower),
+      );
+      if (matchedSupplier) {
+        partyName = matchedSupplier.supplierName;
+      }
     }
-  }
 
   const resolvedBrandOrName =
-    brandOrName || (matchedItem ? matchedItem.brand || matchedItem.name : "");
+    brandOrName ||
+    (intent === "SHOP_EXPENSE"
+      ? "Daily Shop Expense"
+      : matchedItem
+        ? matchedItem.brand || matchedItem.name
+        : "");
   const resolvedCategory =
-    category || (matchedItem ? categoryMap.get(matchedItem.categoryId) || "" : "");
+    intent === "SHOP_EXPENSE"
+      ? normalizeExpenseCategory(category || brandOrName || rawCommand)
+      : category || (matchedItem ? categoryMap.get(matchedItem.categoryId) || "" : "");
   const resolvedTypeOrModel =
     itemTypeOrModel || (matchedItem ? matchedItem.sku : "");
 
   const notesFromModel = sanitizePlainText(String(raw.notes || "")).slice(0, 220);
   const notes =
     notesFromModel ||
-    (intent === "SUPPLIER_PAYMENT"
-      ? `Payment${partyName ? ` to ${partyName}` : ""} - Rs. ${totalAmount.toLocaleString("en-PK")}`
-      : `${[resolvedBrandOrName, resolvedCategory, resolvedTypeOrModel ? `(${resolvedTypeOrModel})` : ""]
-          .filter(Boolean)
-          .join(" ") || "Quick Sale"} - ${quantity} pc${quantity > 1 ? "s" : ""} @ Rs. ${unitPrice.toLocaleString("en-PK")}`);
+    (intent === "SHOP_EXPENSE"
+      ? `${resolvedBrandOrName} (${resolvedCategory}) - Rs. ${totalAmount.toLocaleString("en-PK")}`
+      : intent === "SUPPLIER_PAYMENT"
+        ? `Payment${partyName ? ` to ${partyName}` : ""} - Rs. ${totalAmount.toLocaleString("en-PK")}`
+        : `${[resolvedBrandOrName, resolvedCategory, resolvedTypeOrModel ? `(${resolvedTypeOrModel})` : ""]
+            .filter(Boolean)
+            .join(" ") || "Quick Sale"} - ${quantity} pc${quantity > 1 ? "s" : ""} @ Rs. ${unitPrice.toLocaleString("en-PK")}`);
+
+  const cleanExpDate = sanitizePlainText(String(raw.expenseDate || "")).slice(0, 10);
+  const expenseDate = /^\d{4}-\d{2}-\d{2}$/.test(cleanExpDate)
+    ? cleanExpDate
+    : new Date().toISOString().slice(0, 10);
+  const paymentMode: ExpensePaymentMode =
+    raw.paymentMode === "Online" ? "Online" : "Cash";
 
   const warnings: string[] = [];
   if (raw.warning && sanitizePlainText(String(raw.warning))) {
@@ -195,6 +219,7 @@ export function normalizeQuickCommandResult(params: {
     partyName,
     notes,
     warning: warnings.length > 0 ? Array.from(new Set(warnings)).join(" ") : null,
+    ...(intent === "SHOP_EXPENSE" ? { expenseDate, paymentMode } : {}),
   };
 }
 

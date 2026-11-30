@@ -12,10 +12,14 @@ import {
   ReceiptText,
   ScanLine,
   Settings,
+  Wallet,
   X,
 } from "lucide-react";
+import { BakiCashCard } from "@/components/BakiCashCard";
 import { BillScannerSuppliersPanel } from "@/components/BillScannerSuppliersPanel";
 import { CustomerSaleBillModal } from "@/components/CustomerSaleBillModal";
+import { ExpenseSlipScannerModal } from "@/components/ExpenseSlipScannerModal";
+import { ExpensesPanel } from "@/components/ExpensesPanel";
 import { InventoryManager } from "@/components/InventoryManager";
 import { LedgerSettlementPanel } from "@/components/LedgerSettlementPanel";
 import { QuickCommandBar } from "@/components/QuickCommandBar";
@@ -27,7 +31,13 @@ import { formatCurrency, formatDateTime, formatSignedCurrency } from "@/lib/form
 import { BUSINESS_PRESETS } from "@/lib/presets";
 import type { TenantOverview } from "@/types/domain";
 
-export type DashboardTab = "overview" | "inventory" | "ledger" | "bills" | "workspace";
+export type DashboardTab =
+  | "overview"
+  | "expenses"
+  | "inventory"
+  | "ledger"
+  | "bills"
+  | "workspace";
 
 interface DashboardShellProps {
   overview: TenantOverview;
@@ -45,6 +55,7 @@ export function DashboardShell({
   const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
   const [flashToast, setFlashToastState] = useState<FlashToastPayload | null>(null);
   const [saleScannerOpen, setSaleScannerOpen] = useState(false);
+  const [expenseScannerOpen, setExpenseScannerOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -64,6 +75,9 @@ export function DashboardShell({
     suppliers,
     ledger,
     settlements,
+    expenses = [],
+    weeklyCycles = [],
+    supplierPayments = [],
     storageMode,
   } = overview;
 
@@ -87,6 +101,11 @@ export function DashboardShell({
           icon: LayoutDashboard,
         },
         {
+          id: "expenses" as const,
+          label: `Daily Expenses (${expenses.length})`,
+          icon: Wallet,
+        },
+        {
           id: "inventory" as const,
           label: `Inventory & Categories (${items.length})`,
           icon: Boxes,
@@ -107,7 +126,7 @@ export function DashboardShell({
           icon: Settings,
         },
       ] as const,
-    [items.length, suppliers.length],
+    [expenses.length, items.length, suppliers.length],
   );
 
   useEffect(() => {
@@ -495,6 +514,16 @@ export function DashboardShell({
         </section>
 
         {/* Tab Content */}
+        <ExpenseSlipScannerModal
+          open={expenseScannerOpen}
+          currency={tenant.currency}
+          onOverviewUpdate={onOverviewUpdate}
+          onSuccessToast={(message) =>
+            setFlashToastState({ kind: "success", message })
+          }
+          onClose={() => setExpenseScannerOpen(false)}
+        />
+
         {activeTab === "overview" && (
           <div className="space-y-6">
             <CustomerSaleBillModal
@@ -509,6 +538,13 @@ export function DashboardShell({
               onClose={() => setSaleScannerOpen(false)}
             />
 
+            <BakiCashCard
+              currency={tenant.currency}
+              ledger={ledger}
+              expenses={expenses}
+              onOpenExpensesTab={() => setActiveTab("expenses")}
+            />
+
             <QuickCommandBar
               currency={tenant.currency}
               items={items}
@@ -519,6 +555,7 @@ export function DashboardShell({
                 setFlashToastState({ kind: "success", message })
               }
               onOpenCustomerBillScanner={() => setSaleScannerOpen(true)}
+              onOpenExpenseSlipScanner={() => setExpenseScannerOpen(true)}
             />
 
             <div className="grid gap-6 lg:grid-cols-12">
@@ -686,6 +723,18 @@ export function DashboardShell({
           </div>
         )}
 
+        {activeTab === "expenses" && (
+          <ExpensesPanel
+            currency={tenant.currency}
+            userRole={user.role}
+            ledger={ledger}
+            expenses={expenses}
+            onOverviewUpdate={onOverviewUpdate}
+            onOpenScanSlip={() => setExpenseScannerOpen(true)}
+            onOpenAiCommand={() => setActiveTab("overview")}
+          />
+        )}
+
         {activeTab === "inventory" && (
           <InventoryManager
             currency={tenant.currency}
@@ -701,12 +750,16 @@ export function DashboardShell({
 
         {activeTab === "ledger" && (
           <LedgerSettlementPanel
+            shopName={tenant.businessName}
             currency={tenant.currency}
+            userRole={user.role}
             runningReceivableBalance={metrics.runningReceivableBalance}
             items={items}
             suppliers={suppliers}
             ledger={ledger}
             settlements={settlements}
+            weeklyCycles={weeklyCycles}
+            supplierPayments={supplierPayments}
             onOverviewUpdate={onOverviewUpdate}
             onOpenSuppliers={() => setActiveTab("bills")}
           />

@@ -69,19 +69,21 @@ export async function POST(request: Request) {
       "Parse natural-language commands written in Roman Urdu, Urdu (transliterated or script), or English.",
       "Examples of Roman Urdu / shopkeeper phrasing:",
       '- "mene royal fan ac/dc ceiling 10000 ka sell kia ha" -> SALE_DISPATCH, brandOrName: "Royal", category: "Ceiling Fan", itemTypeOrModel: "AC/DC", qty: 1, unitPrice: 10000, totalAmount: 10000',
-      '- "2 SuperAsia 770 washing machine 14500 ki bechi hain" -> SALE_DISPATCH, qty: 2; "14500 ki" when singular price matches per unit (~14500 each) -> unitPrice: 14500, totalAmount: 29000; if phrasing clearly says "total 29000 ke" divide total by quantity accurately so unitPrice = 14500 and totalAmount = quantity * unitPrice.',
+      '- "2 SuperAsia 770 washing machine 14500 ki bechi hain" -> SALE_DISPATCH, qty: 2; "14500 ki" -> unitPrice: 14500, totalAmount: 29000 (if phrasing says "total 29000 ke", divide total by qty accurately).',
       '- "Ali Traders ko 25000 payment di hai" or "umar farooq traders settle 50000" -> SUPPLIER_PAYMENT, partyName: "Ali Traders", qty: 1, unitPrice: 25000, totalAmount: 25000.',
+      '- "aaj 10000 kharcha hua", "1500 bijli bill aur 500 chai khana ka kharcha", "2000 mazdoori aur riksha kiraya diya" -> SHOP_EXPENSE, brandOrName: concise expense title (e.g. "Bijli Bill & Chai Khana" or "Daily Shop Kharcha"), category MUST be one of ("Tea & Food", "Electricity & Bills", "Shop Rent", "Transport & Delivery", "Staff & Mazdoori", "Maintenance", "Other"), qty: 1, unitPrice: summed total expense (e.g. 2000), totalAmount: 2000, paymentMode: "Cash" or "Online", expenseDate: today YYYY-MM-DD if not given.',
       "Rules:",
-      "- intent MUST be 'SALE_DISPATCH' (default for sell/becha/bechi/dispatch/nikala/dia) or 'SUPPLIER_PAYMENT' (only when explicitly paying/settling a supplier/vendor/account).",
-      "- matchedItemId MUST be the exact '_id' string from the provided inventory catalog that best matches the brand/name/model/type/category, or empty string if no reasonable SKU match exists.",
+      "- intent MUST be 'SALE_DISPATCH' (selling/bechna/dispatch), 'SUPPLIER_PAYMENT' (paying/settling a supplier/vendor), or 'SHOP_EXPENSE' (shop/daily expenses like kharcha, bill, chai, khana, mazdoori, kiraya, rent, repair, transport).",
+      "- matchedItemId MUST be the exact '_id' string from the provided inventory catalog for SALE_DISPATCH, or empty string.",
       "- quantity defaults to 1 if not specified.",
       "- Calculate unitPrice and totalAmount accurately (totalAmount = quantity * unitPrice).",
-      "- Populate notes cleanly like: 'Royal Ceiling Fan (AC/DC) - 1 pc @ Rs. 10,000'.",
-      "- Set warning if matched stock qtyOnHand < quantity or matchedItemId could not be matched.",
+      "- Populate notes cleanly (e.g., 'Royal Ceiling Fan (AC/DC) - 1 pc @ Rs. 10,000' or 'Bijli Bill & Chai - Rs. 2,000').",
+      "- Set warning only if SALE_DISPATCH stock qtyOnHand < quantity or matchedItemId could not be matched.",
     ].join("\n");
 
     const promptBody = JSON.stringify({
       command,
+      todayDate: new Date().toISOString().slice(0, 10),
       currency: overview.tenant.currency,
       inventoryCatalog: catalogPayload,
       suppliersCatalog: suppliersPayload,
@@ -103,7 +105,10 @@ export async function POST(request: Request) {
         responseSchema: {
           type: "OBJECT",
           properties: {
-            intent: { type: "STRING", enum: ["SALE_DISPATCH", "SUPPLIER_PAYMENT"] },
+            intent: {
+              type: "STRING",
+              enum: ["SALE_DISPATCH", "SUPPLIER_PAYMENT", "SHOP_EXPENSE"],
+            },
             matchedItemId: { type: "STRING", nullable: true },
             brandOrName: { type: "STRING" },
             category: { type: "STRING" },
@@ -112,6 +117,8 @@ export async function POST(request: Request) {
             unitPrice: { type: "NUMBER" },
             totalAmount: { type: "NUMBER" },
             partyName: { type: "STRING" },
+            expenseDate: { type: "STRING" },
+            paymentMode: { type: "STRING", enum: ["Cash", "Online"] },
             notes: { type: "STRING" },
             warning: { type: "STRING", nullable: true },
           },
@@ -167,6 +174,10 @@ export async function POST(request: Request) {
           typeof parsedJson.partyName === "string" ? parsedJson.partyName : undefined,
         notes: typeof parsedJson.notes === "string" ? parsedJson.notes : undefined,
         warning: typeof parsedJson.warning === "string" ? parsedJson.warning : null,
+        expenseDate:
+          typeof parsedJson.expenseDate === "string" ? parsedJson.expenseDate : undefined,
+        paymentMode:
+          typeof parsedJson.paymentMode === "string" ? parsedJson.paymentMode : undefined,
       },
       rawCommand: command,
       items: overview.items,

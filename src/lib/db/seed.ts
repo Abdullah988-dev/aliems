@@ -11,9 +11,12 @@ import type {
   Category,
   InventoryItem,
   LedgerEntry,
+  ShopExpense,
   SupplierAccount,
+  SupplierPaymentEntry,
   Tenant,
   User,
+  WeeklyCycle,
   WeeklySettlement,
 } from "@/types/domain";
 
@@ -25,6 +28,9 @@ export interface SeedDataset {
   suppliers?: SupplierAccount[];
   ledger: LedgerEntry[];
   settlements: WeeklySettlement[];
+  expenses?: ShopExpense[];
+  weeklyCycles?: WeeklyCycle[];
+  supplierPayments?: SupplierPaymentEntry[];
 }
 
 export const DEMO_ACCOUNT_PASSWORD = "aliems-demo-pass";

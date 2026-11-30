@@ -13,10 +13,13 @@ import {
 } from "@/lib/accounting";
 import type {
   AdjustStockInput,
+  ArchiveWeeklyCycleInput,
   CommitScannedBillInput,
   CommitScannedBillResult,
   CreateCategoryInput,
+  CreateExpenseInput,
   CreateItemInput,
+  CreateSupplierPaymentInput,
   DatabaseAdapter,
   RecordSaleInput,
   RecordSettlementInput,
@@ -29,14 +32,18 @@ import type {
 import { computeUpdatedSupplierBalance, normalizeScannedItem } from "@/lib/bill-helpers";
 import { buildDemoSeedDataset, type SeedDataset } from "@/lib/db/seed";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
+import { getMondayToSundayCycleBounds } from "@/lib/supplier-payment-helpers";
 import type {
   Category,
   InventoryItem,
   LedgerEntry,
+  ShopExpense,
   SupplierAccount,
+  SupplierPaymentEntry,
   Tenant,
   TenantOverview,
   User,
+  WeeklyCycle,
   WeeklySettlement,
 } from "@/types/domain";
 
@@ -390,6 +397,22 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
       const suppliers = (db.suppliers || [])
         .filter((s) => s.tenantId === tenantId)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const expenses = (db.expenses || [])
+        .filter((e) => e.tenantId === tenantId)
+        .sort((a, b) =>
+          `${b.expenseDate}|${b.createdAt}`.localeCompare(`${a.expenseDate}|${a.createdAt}`),
+        );
+
+      const activeCycle = this.ensureActiveWeeklyCycleMemory(db, tenantId);
+      void activeCycle;
+      const weeklyCycles = (db.weeklyCycles || [])
+        .filter((c) => c.tenantId === tenantId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const supplierPayments = (db.supplierPayments || [])
+        .filter((p) => p.tenantId === tenantId)
+        .sort((a, b) =>
+          `${b.paymentDate}|${b.createdAt}`.localeCompare(`${a.paymentDate}|${a.createdAt}`),
+        );
 
       const metrics = computeWeeklyMetrics({ items, ledger, settlements, suppliers });
       const { passwordHash: _ignored, ...safeUser } = user;
@@ -405,8 +428,33 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         suppliers,
         ledger,
         settlements,
+        expenses,
+        weeklyCycles,
+        supplierPayments,
       };
     });
+  }
+
+  private ensureActiveWeeklyCycleMemory(db: SeedDataset, tenantId: string): WeeklyCycle {
+    if (!db.weeklyCycles) db.weeklyCycles = [];
+    const active = db.weeklyCycles.find(
+      (c) => c.tenantId === tenantId && c.status === "active",
+    );
+    if (active) return active;
+
+    const bounds = getMondayToSundayCycleBounds();
+    const cycle: WeeklyCycle = {
+      id: newId("wkc"),
+      tenantId,
+      label: bounds.label,
+      startDate: bounds.startDate,
+      endDate: bounds.endDate,
+      status: "active",
+      createdAt: new Date().toISOString(),
+    };
+    db.weeklyCycles.push(cycle);
+    this.persist();
+    return cycle;
   }
 
   async createCategory(input: CreateCategoryInput): Promise<Category> {
@@ -1365,6 +1413,226 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         createdCategoriesCount,
         billTotal,
         supplier,
+      };
+    });
+  }
+
+  async listExpenses(tenantId: string): Promise<ShopExpense[]> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      return (db.expenses || [])
+        .filter((e) => e.tenantId === tenantId)
+        .sort((a, b) =>
+          `${b.expenseDate}|${b.createdAt}`.localeCompare(`${a.expenseDate}|${a.createdAt}`),
+        )
+        .map((e) => ({ ...e }));
+    });
+  }
+
+  async createExpense(input: CreateExpenseInput): Promise<ShopExpense> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.expenses) db.expenses = [];
+
+      const title = input.title.trim();
+      if (!title) throw new Error("Expense title is required.");
+      const amount = roundMoney(input.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error("Expense amount must be greater than zero.");
+      }
+
+      const nowIso = new Date().toISOString();
+      const expenseDate =
+        input.expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(input.expenseDate)
+          ? input.expenseDate
+          : nowIso.slice(0, 10);
+
+      const expense: ShopExpense = {
+        id: newId("exp"),
+        tenantId: input.tenantId,
+        title,
+        category: input.category,
+        amount,
+        expenseDate,
+        paymentMode: input.paymentMode,
+        source: input.source,
+        notes: input.notes?.trim() || undefined,
+        createdByUserId: input.userId,
+        createdAt: nowIso,
+      };
+
+      db.expenses.push(expense);
+      this.persist();
+      return { ...expense };
+    });
+  }
+
+  async deleteExpense(tenantId: string, expenseId: string): Promise<void> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.expenses) db.expenses = [];
+      const idx = db.expenses.findIndex(
+        (e) => e.tenantId === tenantId && e.id === expenseId,
+      );
+      if (idx === -1) {
+        throw new Error("Expense record not found in this workspace.");
+      }
+      db.expenses.splice(idx, 1);
+      this.persist();
+    });
+  }
+
+  async listWeeklyCycles(tenantId: string): Promise<WeeklyCycle[]> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      this.ensureActiveWeeklyCycleMemory(db, tenantId);
+      return (db.weeklyCycles || [])
+        .filter((c) => c.tenantId === tenantId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((c) => ({ ...c }));
+    });
+  }
+
+  async listSupplierPayments(tenantId: string): Promise<SupplierPaymentEntry[]> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      return (db.supplierPayments || [])
+        .filter((p) => p.tenantId === tenantId)
+        .sort((a, b) =>
+          `${b.paymentDate}|${b.createdAt}`.localeCompare(`${a.paymentDate}|${a.createdAt}`),
+        )
+        .map((p) => ({ ...p }));
+    });
+  }
+
+  async createSupplierPayment(
+    input: CreateSupplierPaymentInput,
+  ): Promise<SupplierPaymentEntry> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.supplierPayments) db.supplierPayments = [];
+
+      const partyName = input.partyName.trim();
+      if (!partyName) {
+        throw new Error("Supplier / Party name is required.");
+      }
+      const amount = roundMoney(input.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error("Payment amount must be greater than zero.");
+      }
+
+      const activeCycle = this.ensureActiveWeeklyCycleMemory(db, input.tenantId);
+      const targetCycle = input.weekCycleId
+        ? (db.weeklyCycles || []).find(
+            (c) => c.tenantId === input.tenantId && c.id === input.weekCycleId,
+          ) ?? null
+        : activeCycle;
+
+      if (!targetCycle) {
+        throw new Error("Selected weekly cycle does not exist in this workspace.");
+      }
+
+      const nowIso = new Date().toISOString();
+      const paymentDate =
+        input.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate)
+          ? input.paymentDate
+          : nowIso.slice(0, 10);
+
+      const entry: SupplierPaymentEntry = {
+        id: newId("spay"),
+        tenantId: input.tenantId,
+        partyName,
+        amount,
+        paymentDate,
+        paymentMode: input.paymentMode === "Bank / Online" ? "Bank / Online" : "Cash",
+        notes: input.notes?.trim() || undefined,
+        weekCycleId: targetCycle.id,
+        archived: targetCycle.status === "archived",
+        createdByUserId: input.userId,
+        createdAt: nowIso,
+      };
+
+      db.supplierPayments.push(entry);
+      this.persist();
+      return { ...entry };
+    });
+  }
+
+  async deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.supplierPayments) db.supplierPayments = [];
+      const idx = db.supplierPayments.findIndex(
+        (p) => p.tenantId === tenantId && p.id === paymentId,
+      );
+      if (idx === -1) {
+        throw new Error("Supplier payment record not found in this workspace.");
+      }
+      db.supplierPayments.splice(idx, 1);
+      this.persist();
+    });
+  }
+
+  async archiveWeeklyCycle(input: ArchiveWeeklyCycleInput): Promise<{
+    archivedCycle: WeeklyCycle;
+    nextActiveCycle: WeeklyCycle;
+    archivedPaymentsCount: number;
+  }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.supplierPayments) db.supplierPayments = [];
+      const activeCycle = this.ensureActiveWeeklyCycleMemory(db, input.tenantId);
+
+      const targetId = input.weekCycleId || activeCycle.id;
+      const cycle = (db.weeklyCycles || []).find(
+        (c) => c.tenantId === input.tenantId && c.id === targetId,
+      );
+      if (!cycle) {
+        throw new Error("Weekly cycle not found in this workspace.");
+      }
+      if (cycle.status === "archived") {
+        throw new Error("This week is already archived.");
+      }
+
+      const nowIso = new Date().toISOString();
+      cycle.label = input.customLabel?.trim() || cycle.label;
+      cycle.status = "archived";
+      cycle.archivedAt = nowIso;
+      cycle.archivedByUserId = input.userId;
+
+      let archivedPaymentsCount = 0;
+      for (const p of db.supplierPayments) {
+        if (p.tenantId === input.tenantId && p.weekCycleId === cycle.id) {
+          p.archived = true;
+          archivedPaymentsCount += 1;
+        }
+      }
+
+      const existingCount = (db.weeklyCycles || []).filter(
+        (c) => c.tenantId === input.tenantId,
+      ).length;
+      const bounds = getMondayToSundayCycleBounds();
+      const nextLabel =
+        bounds.label === cycle.label
+          ? `${bounds.label} · Batch ${existingCount + 1}`
+          : bounds.label;
+
+      const nextActiveCycle: WeeklyCycle = {
+        id: newId("wkc"),
+        tenantId: input.tenantId,
+        label: nextLabel,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        status: "active",
+        createdAt: new Date(Date.now() + 1).toISOString(),
+      };
+      db.weeklyCycles!.push(nextActiveCycle);
+      this.persist();
+
+      return {
+        archivedCycle: { ...cycle },
+        nextActiveCycle: { ...nextActiveCycle },
+        archivedPaymentsCount,
       };
     });
   }

@@ -277,6 +277,58 @@ export const quickCommandSchema = z
   })
   .strict();
 
+export const createExpenseSchema = z
+  .object({
+    title: safeText(1, 140, "Expense title"),
+    category: z
+      .enum([
+        "Tea & Food",
+        "Electricity & Bills",
+        "Shop Rent",
+        "Transport & Delivery",
+        "Staff & Mazdoori",
+        "Maintenance",
+        "Other",
+      ])
+      .default("Other"),
+    amount: nonNegativeNumber("Expense amount").refine((n) => n > 0, {
+      message: "Expense amount must be greater than zero.",
+    }),
+    expenseDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Expense date must be YYYY-MM-DD.")
+      .optional(),
+    paymentMode: z.enum(["Cash", "Online"]).default("Cash"),
+    source: z.enum(["Manual", "AI Command", "AI Slip Scanner"]).default("Manual"),
+    notes: optionalSafeText(240),
+  })
+  .strict();
+
+export const createSupplierPaymentSchema = z
+  .object({
+    partyName: safeText(1, 120, "Supplier / Party name"),
+    amount: nonNegativeNumber("Payment amount").refine((n) => n > 0, {
+      message: "Payment amount must be greater than zero.",
+    }),
+    paymentDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Payment date must be YYYY-MM-DD.")
+      .optional(),
+    paymentMode: z.enum(["Cash", "Bank / Online"]).default("Cash"),
+    weekCycleId: idString("Week cycle ID").optional(),
+    notes: optionalSafeText(240),
+  })
+  .strict();
+
+export const archiveWeekCycleSchema = z
+  .object({
+    weekCycleId: idString("Week cycle ID").optional(),
+    customLabel: optionalSafeText(80),
+  })
+  .strict();
+
 export const commitSaleBillSchema = z
   .object({
     customerName: optionalSafeText(120),

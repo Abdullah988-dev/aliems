@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, FileDown, Landmark, Wallet } from "lucide-react";
 import { CashFlowPdfModal } from "@/components/CashFlowPdfModal";
+import { SupplierPaymentLedger } from "@/components/SupplierPaymentLedger";
 import { getCurrentWeekLabel } from "@/lib/accounting";
 import { formatCurrency, formatDateTime, formatSignedCurrency } from "@/lib/format";
 import type {
@@ -10,17 +11,23 @@ import type {
   LedgerEntry,
   LedgerEntryType,
   SupplierAccount,
+  SupplierPaymentEntry,
   TenantOverview,
+  WeeklyCycle,
   WeeklySettlement,
 } from "@/types/domain";
 
 interface LedgerSettlementPanelProps {
+  shopName?: string;
   currency: string;
+  userRole?: "owner" | "operator";
   runningReceivableBalance: number;
   items: InventoryItem[];
   suppliers?: SupplierAccount[];
   ledger: LedgerEntry[];
   settlements: WeeklySettlement[];
+  weeklyCycles?: WeeklyCycle[];
+  supplierPayments?: SupplierPaymentEntry[];
   onOverviewUpdate: (overview: TenantOverview) => void;
   onOpenSuppliers?: () => void;
 }
@@ -35,12 +42,16 @@ const ENTRY_TYPE_LABELS: Record<LedgerEntryType, string> = {
 };
 
 export function LedgerSettlementPanel({
+  shopName = "Ali Electronic",
   currency,
+  userRole = "operator",
   runningReceivableBalance,
   items,
   suppliers = [],
   ledger,
   settlements,
+  weeklyCycles = [],
+  supplierPayments = [],
   onOverviewUpdate,
   onOpenSuppliers,
 }: LedgerSettlementPanelProps) {
@@ -125,6 +136,16 @@ export function LedgerSettlementPanel({
 
   return (
     <div className="space-y-5 sm:space-y-6">
+      <SupplierPaymentLedger
+        shopName={shopName}
+        currency={currency}
+        userRole={userRole}
+        suppliers={suppliers}
+        weeklyCycles={weeklyCycles}
+        supplierPayments={supplierPayments}
+        onOverviewUpdate={onOverviewUpdate}
+      />
+
       <CashFlowPdfModal
         open={pdfModalOpen}
         currency={currency}
