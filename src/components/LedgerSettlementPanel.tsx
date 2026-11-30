@@ -76,14 +76,23 @@ export function LedgerSettlementPanel({
 
   async function handleRecordSettlement(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     setSuccessMsg(null);
     setSubmitting(true);
     try {
       const amount = Number(settledAmount);
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `stl_${Date.now()}`;
+
       const res = await fetch("/api/settlements", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           settledAmount: amount,
           weekLabel,

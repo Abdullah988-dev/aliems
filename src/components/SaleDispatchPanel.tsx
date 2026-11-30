@@ -96,7 +96,7 @@ export function SaleDispatchPanel({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeItem) return;
+    if (!activeItem || submitting) return;
     if (parsedQty <= 0) {
       setError("Quantity must be at least 1.");
       return;
@@ -110,6 +110,10 @@ export function SaleDispatchPanel({
     setSuccessMsg(null);
     setSubmitting(true);
     try {
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `dsp_${Date.now()}`;
       const committedSku = activeItem.sku;
       const committedName = activeItem.name;
       const committedBrand = activeItem.brand;
@@ -120,7 +124,10 @@ export function SaleDispatchPanel({
 
       const res = await fetch("/api/sales", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           itemId: activeItem.id,
           quantity: committedQty,

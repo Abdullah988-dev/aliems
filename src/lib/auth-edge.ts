@@ -4,7 +4,12 @@ export const SESSION_COOKIE_NAME = "aliems_session";
 
 function getEdgeSecret(): string | null {
   const configured = process.env.AUTH_SECRET?.trim();
-  if (configured) return configured;
+  if (configured) {
+    if (process.env.NODE_ENV === "production" && configured.length < 32) {
+      return null;
+    }
+    return configured;
+  }
   if (process.env.NODE_ENV === "production") {
     return null;
   }

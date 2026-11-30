@@ -155,16 +155,24 @@ export function InventoryManager({
 
   async function handleAddItem(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setModalError(null);
     setError(null);
     setNotice(null);
     setBusy(true);
     try {
       const targetSalePrice = newSale.trim() === "" ? null : Number(newSale);
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `add_${Date.now()}`;
 
       const res = await fetch("/api/inventory", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           categoryId: newCategoryId || categories[0]?.id,
           sku: newSku,
@@ -274,7 +282,7 @@ export function InventoryManager({
 
   async function handleStockAction(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeAction || activeAction.mode === "edit") return;
+    if (!activeAction || activeAction.mode === "edit" || busy) return;
     setModalError(null);
     setError(null);
     setNotice(null);
@@ -297,9 +305,17 @@ export function InventoryManager({
               notes: actionNotes || "Manual audit adjustment",
             };
 
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `stk_${Date.now()}`;
+
       const res = await fetch(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify(payload),
       });
       const data = await res.json();

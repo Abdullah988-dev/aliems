@@ -178,7 +178,9 @@ export function QuickCommandBar({
       rec.onerror = (ev) => {
         setListening(false);
         recognitionRef.current = null;
-        if (ev?.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+        if (ev?.error === "not-allowed" || ev?.error === "service-not-allowed") {
+          setError("Microphone access denied. Enable microphone permission in your browser settings.");
+        } else if (ev?.error && ev.error !== "aborted" && ev.error !== "no-speech") {
           setError(`Microphone error: ${ev.error}. Ensure mic permission is allowed.`);
         }
       };
@@ -263,8 +265,13 @@ export function QuickCommandBar({
 
   async function handleConfirmCommit(e: React.FormEvent) {
     e.preventDefault();
-    if (!preview) return;
+    if (!preview || committing) return;
     setError(null);
+
+    const idempotencyKey =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `qcmd_${Date.now()}`;
 
     if (isSaleIntent) {
       if (!matchedItem) {
@@ -290,7 +297,10 @@ export function QuickCommandBar({
       try {
         const res = await fetch("/api/sales", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Idempotency-Key": idempotencyKey,
+          },
           body: JSON.stringify({
             itemId: matchedItem.id,
             quantity: validQty,
@@ -328,7 +338,10 @@ export function QuickCommandBar({
     try {
       const res = await fetch("/api/settlements", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           settledAmount: paymentAmount,
           weekLabel: getCurrentWeekLabel(),

@@ -66,7 +66,7 @@ function buildSecurityHeaders(nonce: string, isProd: boolean): Record<string, st
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
-    "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
+    "Permissions-Policy": "camera=(self), microphone=(self), geolocation=()",
     "X-XSS-Protection": "0",
     "Cross-Origin-Opener-Policy": "same-origin",
   };

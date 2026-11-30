@@ -9,7 +9,14 @@ const BCRYPT_COST = 12;
 
 function getSecret(): string {
   const configured = process.env.AUTH_SECRET?.trim();
-  if (configured) return configured;
+  if (configured) {
+    if (process.env.NODE_ENV === "production" && configured.length < 32) {
+      throw new Error(
+        "AUTH_SECRET must be at least 32 characters long in production.",
+      );
+    }
+    return configured;
+  }
 
   if (process.env.NODE_ENV === "production") {
     throw new Error(
@@ -130,7 +137,7 @@ export async function setSessionCookie(
   const cookieStore = await cookies();
   cookieStore.set(SESSION_COOKIE, token, {
     httpOnly: true,
-    sameSite: "strict",
+    sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: SESSION_TTL_SECONDS,
@@ -141,7 +148,7 @@ export async function clearSessionCookie(): Promise<void> {
   const cookieStore = await cookies();
   cookieStore.set(SESSION_COOKIE, "", {
     httpOnly: true,
-    sameSite: "strict",
+    sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: 0,

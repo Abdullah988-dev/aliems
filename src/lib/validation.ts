@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sanitizePlainText } from "@/lib/sanitize";
+import { isValidMongoOrAppId, sanitizePlainText } from "@/lib/sanitize";
 
 const safeText = (min: number, max: number, label: string) =>
   z
@@ -24,7 +24,7 @@ const idString = (label: string) =>
     .trim()
     .min(1, `${label} is required.`)
     .max(80, `${label} is invalid.`)
-    .regex(/^[a-zA-Z0-9_-]+$/, `${label} contains invalid characters.`);
+    .refine((v) => isValidMongoOrAppId(v), `${label} contains invalid ID format.`);
 
 const nonNegativeNumber = (label: string) =>
   z.preprocess(

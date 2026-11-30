@@ -9,7 +9,7 @@ const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 const DEFAULT_BACKOFF_MS = [500, 1000, 1500, 2000] as const;
 const MAX_ATTEMPTS = 5;
 
-const MAX_BILL_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_BILL_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB
 
 const ALLOWED_BILL_MIME_TYPES = new Set([
   "image/jpeg",
@@ -80,7 +80,7 @@ export async function parseUploadedBillDocument(request: Request): Promise<
   if (uploaded.size === 0 || uploaded.size > MAX_BILL_UPLOAD_BYTES) {
     return {
       ok: false,
-      error: `Invalid file size (${uploaded.size} bytes). Bill file must be between 1 byte and 10 MB.`,
+      error: `Invalid file size (${uploaded.size} bytes). Bill file must be between 1 byte and 8 MB.`,
     };
   }
 

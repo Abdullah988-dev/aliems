@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { buildWeeklyCashFlowReport } from "@/lib/cashflow-ledger";
 import { getDb } from "@/lib/db";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
@@ -17,8 +22,10 @@ export async function POST(request: NextRequest) {
   if (error) return error;
 
   try {
-    const rawBody = await request.json();
-    const parsed = cashFlowReportSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = cashFlowReportSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }

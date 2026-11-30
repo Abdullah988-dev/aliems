@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { callGeminiWithRetry } from "@/lib/ai/gemini-client";
-import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
 import { normalizeQuickCommandResult } from "@/lib/quick-command-helpers";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
@@ -24,8 +29,10 @@ export async function POST(request: Request) {
   }
 
   try {
-    const rawBody = await request.json();
-    const parsedInput = quickCommandSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsedInput = quickCommandSchema.safeParse(bodyRes.data);
     if (!parsedInput.success) {
       return jsonError(formatZodError(parsedInput.error), 400);
     }

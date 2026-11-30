@@ -218,6 +218,7 @@ export function BillScannerSuppliersPanel({
   }
 
   async function handleCommitBillToLiveStock() {
+    if (savingBill) return;
     if (!draftBill || draftBill.items.length === 0) {
       setScanError("Add at least one item row before saving to live stock.");
       return;
@@ -233,9 +234,17 @@ export function BillScannerSuppliersPanel({
     setNotice(null);
     setSavingBill(true);
     try {
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `bill_${Date.now()}`;
+
       const res = await fetch("/api/inventory/commit-bill", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           supplierName: draftBill.supplierName.trim(),
           billDate: draftBill.billDate.trim(),
@@ -283,6 +292,7 @@ export function BillScannerSuppliersPanel({
 
   async function handleSupplierSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (savingSup) return;
     setSupError(null);
     setNotice(null);
     setSavingSup(true);

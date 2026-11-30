@@ -1,8 +1,10 @@
+import { NextRequest } from "next/server";
 import { describe, expect, it } from "vitest";
 import { parseOptionalPrice } from "@/lib/accounting";
 import {
   callGeminiWithRetry,
   getGeminiModelPriorityList,
+  parseUploadedBillDocument,
 } from "@/lib/ai/gemini-client";
 import { requireRole } from "@/lib/api-helpers";
 import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from "@/lib/auth";
@@ -10,6 +12,7 @@ import { verifySessionTokenEdge } from "@/lib/auth-edge";
 import { buildSampleScannedBill, computeUpdatedSupplierBalance } from "@/lib/bill-helpers";
 import { buildWeeklyCashFlowReport } from "@/lib/cashflow-ledger";
 import { MemoryJsonAdapter } from "@/lib/db/memory-json-adapter";
+import { claimIdempotencyGuard } from "@/lib/idempotency";
 import { buildWeeklyCashFlowPdfDoc } from "@/lib/pdf/weekly-cashflow-ledger";
 import {
   computeQuickSalePreview,
@@ -21,7 +24,12 @@ import {
   normalizeScannedSaleBillPayload,
   validateSaleBillCommit,
 } from "@/lib/sale-bill-helpers";
-import { sanitizePlainText } from "@/lib/sanitize";
+import {
+  isValidMongoOrAppId,
+  sanitizePlainText,
+  stripMongoOperators,
+} from "@/lib/sanitize";
+import { middleware } from "@/middleware";
 import {
   cashFlowReportSchema,
   commitSaleBillSchema,
@@ -1122,5 +1130,214 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
     expect(updatedItem?.qtyOnHand).toBe(2);
     expect(ov!.metrics.runningReceivableBalance).toBe(29000);
     expect(ov!.metrics.inventoryAssetValue).toBe(24000);
+  });
+
+  it("rejects unauthenticated API requests with 401, blocks non-owner admin access, strips NoSQL operators, and enforces 8MB uploads", async () => {
+    const protectedEndpoints = [
+      "/api/inventory",
+      "/api/sales",
+      "/api/inventory/commit-bill",
+      "/api/ai/scan-sale-bill",
+      "/api/ai/quick-command",
+      "/api/tenant/overview",
+    ];
+
+    for (const ep of protectedEndpoints) {
+      const req = new NextRequest(`http://localhost:3000${ep}`, { method: "POST" });
+      const res = await middleware(req);
+      expect(res.status).toBe(401);
+    }
+
+    // Tampered token -> 401
+    const tamperedReq = new NextRequest("http://localhost:3000/api/inventory", {
+      method: "POST",
+      headers: { cookie: "aliems_session=invalid.tampered_sig" },
+    });
+    expect((await middleware(tamperedReq)).status).toBe(401);
+
+    // Non-owner operator on /api/admin/audit -> 403
+    const opToken = signSessionToken({
+      userId: "usr_op_1",
+      tenantId: "ten_1",
+      email: "op@aliems.local",
+      role: "operator",
+    });
+    const adminReq = new NextRequest("http://localhost:3000/api/admin/audit", {
+      method: "GET",
+      headers: { cookie: `aliems_session=${opToken}` },
+    });
+    expect((await middleware(adminReq)).status).toBe(403);
+
+    // Security headers allow self camera & microphone for mobile bill capture and voice commands
+    expect(
+      (await middleware(adminReq)).headers.get("Permissions-Policy"),
+    ).toContain("camera=(self)");
+    expect(
+      (await middleware(adminReq)).headers.get("Permissions-Policy"),
+    ).toContain("microphone=(self)");
+
+    // Strip MongoDB $ operators & dotted prototype pollution keys recursively
+    const dirty = {
+      email: "a@b.com",
+      $where: "1==1",
+      nested: { $gt: "", "user.role": "owner", ok: "keep" },
+    };
+    const cleaned = stripMongoOperators(dirty) as Record<string, unknown>;
+    expect("$where" in cleaned).toBe(false);
+    expect(
+      (cleaned.nested as Record<string, unknown>).$gt,
+    ).toBeUndefined();
+    expect(
+      (cleaned.nested as Record<string, unknown>)["user.role"],
+    ).toBeUndefined();
+    expect((cleaned.nested as Record<string, unknown>).ok).toBe("keep");
+
+    expect(isValidMongoOrAppId("65f1a2b3c4d5e6f7a8b9c0d1")).toBe(true);
+    expect(isValidMongoOrAppId("itm_abc123456")).toBe(true);
+    expect(isValidMongoOrAppId("bad$id;drop")).toBe(false);
+
+    // Reject oversized >8MB upload cleanly
+    const oversizedBytes = new Uint8Array(8 * 1024 * 1024 + 10);
+    const bigFile = new File([oversizedBytes], "huge.jpg", { type: "image/jpeg" });
+    const fd = new FormData();
+    fd.append("file", bigFile);
+    const uploadRes = await parseUploadedBillDocument(
+      new Request("http://localhost:3000/api/ai/scan-bill", {
+        method: "POST",
+        body: fd,
+      }),
+    );
+    expect(uploadRes.ok).toBe(false);
+    if (!uploadRes.ok) {
+      expect(uploadRes.error).toContain("8 MB");
+    }
+  });
+
+  it("prevents duplicate bills/items and guarantees accurate stock increments and deductions (13 -> 12 -> 17)", async () => {
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    const tenantA = await db.registerTenant({
+      businessName: "Tariq Appliances",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Tariq",
+      email: `tariq_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Pass!2026"),
+      includeStarterStock: false,
+    });
+    const tenantB = await db.registerTenant({
+      businessName: "B Store",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "B Owner",
+      email: `bstore_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Pass!2026"),
+      includeStarterStock: false,
+    });
+
+    let ovA = await db.getTenantOverview(tenantA.tenant.id, tenantA.user.id);
+    const catId = ovA!.categories[0].id;
+
+    // Create item with qty 10
+    const created = await db.createInventoryItem({
+      tenantId: tenantA.tenant.id,
+      userId: tenantA.user.id,
+      categoryId: catId,
+      sku: "PAK-INV-13",
+      name: "Pak Inverter Fan 56",
+      brand: "PakFan",
+      unitCostPrice: 8000,
+      targetSalePrice: 10500,
+      qtyOnHand: 10,
+      reorderLevel: 2,
+    });
+
+    // Adding matching Brand + Name + Category merges quantity (+3 -> 13) instead of creating duplicate row
+    await db.createInventoryItem({
+      tenantId: tenantA.tenant.id,
+      userId: tenantA.user.id,
+      categoryId: catId,
+      name: "pak inverter fan 56 ",
+      brand: "pakfan",
+      unitCostPrice: 8000,
+      qtyOnHand: 3,
+      reorderLevel: 2,
+    });
+
+    ovA = await db.getTenantOverview(tenantA.tenant.id, tenantA.user.id);
+    expect(ovA!.items).toHaveLength(1);
+    expect(ovA!.items[0].qtyOnHand).toBe(13);
+
+    // Sale of 1 unit decrements 13 -> 12
+    await db.recordSaleDispatch({
+      tenantId: tenantA.tenant.id,
+      userId: tenantA.user.id,
+      itemId: created.item.id,
+      quantity: 1,
+      unitSalePrice: 10500,
+      customerName: "Cash Customer",
+    });
+
+    ovA = await db.getTenantOverview(tenantA.tenant.id, tenantA.user.id);
+    expect(ovA!.items[0].qtyOnHand).toBe(12);
+
+    // Purchase bill commit of +5 on matching SKU increments 12 -> 17 without creating duplicate item
+    await db.commitScannedBill({
+      tenantId: tenantA.tenant.id,
+      userId: tenantA.user.id,
+      supplierName: "PakFan Factory",
+      billDate: "2026-11-30",
+      items: [
+        {
+          itemName: "Pak Inverter Fan 56",
+          skuOrModel: "PAK-INV-13",
+          category: "Fans",
+          quantity: 5,
+          unitCost: 8200,
+        },
+      ],
+    });
+
+    ovA = await db.getTenantOverview(tenantA.tenant.id, tenantA.user.id);
+    expect(ovA!.items).toHaveLength(1);
+    expect(ovA!.items[0].qtyOnHand).toBe(17);
+
+    // Tenant B still has zero access to Tenant A's item
+    await expect(
+      db.recordSaleDispatch({
+        tenantId: tenantB.tenant.id,
+        userId: tenantB.user.id,
+        itemId: created.item.id,
+        quantity: 1,
+        unitSalePrice: 10500,
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    // Idempotency guard blocks duplicate bill/sale submission
+    const idempKey = `idem_${Date.now()}`;
+    const firstGuard = claimIdempotencyGuard({
+      tenantId: tenantA.tenant.id,
+      scope: "sales:dispatch",
+      idempotencyKey: idempKey,
+      fingerprintPayload: { itemId: created.item.id, quantity: 1, unitSalePrice: 10500 },
+    });
+    expect(firstGuard.ok).toBe(true);
+
+    const dupKeyGuard = claimIdempotencyGuard({
+      tenantId: tenantA.tenant.id,
+      scope: "sales:dispatch",
+      idempotencyKey: idempKey,
+      fingerprintPayload: { itemId: created.item.id, quantity: 1, unitSalePrice: 10500 },
+    });
+    expect(dupKeyGuard.ok).toBe(false);
+
+    const dupFpGuard = claimIdempotencyGuard({
+      tenantId: tenantA.tenant.id,
+      scope: "sales:dispatch",
+      idempotencyKey: "different-key-same-payload",
+      fingerprintPayload: { itemId: created.item.id, quantity: 1, unitSalePrice: 10500 },
+    });
+    expect(dupFpGuard.ok).toBe(false);
   });
 });

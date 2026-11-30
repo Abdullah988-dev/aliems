@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
-import { jsonError, requireApiSession, requireRole, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  requireRole,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { formatZodError, updateTenantProfileSchema } from "@/lib/validation";
@@ -19,8 +25,10 @@ export async function PATCH(request: Request) {
   if (roleErr) return roleErr;
 
   try {
-    const rawBody = await request.json();
-    const parsed = updateTenantProfileSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = updateTenantProfileSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }

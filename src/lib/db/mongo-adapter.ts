@@ -559,20 +559,16 @@ export class MongoAdapter implements DatabaseAdapter {
       this.findTenantById(input.tenantId),
       db
         .collection<InventoryItem>("items")
-        .find({ tenantId: input.tenantId, isDeleted: { $ne: true } }, { projection: { sku: 1 } })
+        .find({ tenantId: input.tenantId, isDeleted: { $ne: true } }, { projection: { _id: 0 } })
         .toArray(),
     ]);
-    const existingSkus = new Set(existingActive.map((i) => i.sku.toUpperCase()));
+    const activeItems = existingActive.map(normalizeMongoItem);
+    const existingSkus = new Set(activeItems.map((i) => i.sku.toUpperCase()));
 
     const rawSku = (input.sku ?? "").trim().toUpperCase();
-    const sku =
-      !rawSku || rawSku.endsWith("-")
-        ? generateUniqueSku(rawSku || tenant?.skuPrefix || "SKU", existingSkus)
-        : rawSku;
+    const normName = input.name.trim().toLowerCase();
+    const normBrand = input.brand.trim().toLowerCase();
 
-    if (existingSkus.has(sku)) {
-      throw new Error(`SKU "${sku}" already exists in your inventory.`);
-    }
     if (!input.name.trim()) {
       throw new Error("Item name is required.");
     }
@@ -582,6 +578,36 @@ export class MongoAdapter implements DatabaseAdapter {
     if (!Number.isFinite(input.unitCostPrice) || input.unitCostPrice < 0) {
       throw new Error("Unit cost price must be a non-negative number.");
     }
+
+    // Match existing active SKU or (Brand + Model/Name + Category) case-insensitively to prevent duplicates
+    const existingMatch = activeItems.find(
+      (it) =>
+        (rawSku && !rawSku.endsWith("-") && it.sku.toUpperCase() === rawSku) ||
+        (it.categoryId === input.categoryId &&
+          it.name.trim().toLowerCase() === normName &&
+          it.brand.trim().toLowerCase() === normBrand),
+    );
+
+    if (existingMatch) {
+      if (input.qtyOnHand > 0) {
+        return this.restockInventoryItem({
+          tenantId: input.tenantId,
+          userId: input.userId,
+          itemId: existingMatch.id,
+          addedQty: input.qtyOnHand,
+          unitCostPrice: input.unitCostPrice,
+          notes: "Merged quantity into matching existing SKU (duplicate prevented)",
+        });
+      }
+      throw new Error(
+        `Matching SKU "${existingMatch.sku}" (${existingMatch.name}) already exists in your inventory.`,
+      );
+    }
+
+    const sku =
+      !rawSku || rawSku.endsWith("-")
+        ? generateUniqueSku(rawSku || tenant?.skuPrefix || "SKU", existingSkus)
+        : rawSku;
     const targetSalePrice = parseOptionalPrice(input.targetSalePrice);
 
     const { inventoryAssetValue, runningReceivableBalance } =
@@ -884,8 +910,8 @@ export class MongoAdapter implements DatabaseAdapter {
     await db.collection("items").updateOne(
       { tenantId: input.tenantId, id: input.itemId, isDeleted: { $ne: true } },
       {
+        $inc: { qtyOnHand: input.addedQty },
         $set: {
-          qtyOnHand: updatedItem.qtyOnHand,
           unitCostPrice: updatedItem.unitCostPrice,
           updatedAt: nowIso,
         },
@@ -951,10 +977,21 @@ export class MongoAdapter implements DatabaseAdapter {
       updatedAt: nowIso,
     };
 
-    await db.collection("items").updateOne(
-      { tenantId: input.tenantId, id: input.itemId, isDeleted: { $ne: true } },
-      { $set: { qtyOnHand: nextQty, updatedAt: nowIso } },
-    );
+    const adjustFilter: Record<string, unknown> = {
+      tenantId: input.tenantId,
+      id: input.itemId,
+      isDeleted: { $ne: true },
+    };
+    if (input.qtyDelta < 0) {
+      adjustFilter.qtyOnHand = { $gte: Math.abs(input.qtyDelta) };
+    }
+    const adjRes = await db.collection("items").updateOne(adjustFilter, {
+      $inc: { qtyOnHand: input.qtyDelta },
+      $set: { updatedAt: nowIso },
+    });
+    if (adjRes.modifiedCount === 0) {
+      throw new Error("Stock adjustment failed due to concurrent inventory update.");
+    }
 
     const ledgerEntry: LedgerEntry = {
       id: newId("led"),
@@ -1021,7 +1058,10 @@ export class MongoAdapter implements DatabaseAdapter {
         isDeleted: { $ne: true },
         qtyOnHand: { $gte: input.quantity },
       },
-      { $set: { qtyOnHand: calc.newQtyOnHand, updatedAt: nowIso } },
+      {
+        $inc: { qtyOnHand: -input.quantity },
+        $set: { updatedAt: nowIso },
+      },
     );
 
     if (updateRes.modifiedCount === 0) {
@@ -1264,11 +1304,22 @@ export class MongoAdapter implements DatabaseAdapter {
 
       const normSku = norm.skuOrModel.trim().toUpperCase();
       const normNameLower = norm.itemName.trim().toLowerCase();
+      const normCatLower = norm.category.trim().toLowerCase();
+
+      const catSlug = slugifyCategory(norm.category) || "general";
+      const matchedCat = categories.find(
+        (c) =>
+          c.slug === catSlug ||
+          c.name.trim().toLowerCase() === normCatLower,
+      );
 
       const existingItem = activeItems.find(
         (i) =>
           (normSku && i.sku.toUpperCase() === normSku) ||
-          i.name.trim().toLowerCase() === normNameLower,
+          (i.name.trim().toLowerCase() === normNameLower &&
+            (!matchedCat || i.categoryId === matchedCat.id)) ||
+          (i.brand.trim() &&
+            `${i.brand.trim().toLowerCase()} ${i.name.trim().toLowerCase()}` === normNameLower),
       );
 
       if (existingItem) {
@@ -1285,8 +1336,8 @@ export class MongoAdapter implements DatabaseAdapter {
         await db.collection("items").updateOne(
           { tenantId: input.tenantId, id: existingItem.id, isDeleted: { $ne: true } },
           {
+            $inc: { qtyOnHand: qty },
             $set: {
-              qtyOnHand: nextQty,
               unitCostPrice: unitCost,
               supplierRef: existingItem.supplierRef,
               updatedAt: nowIso,

@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
 import { roundMoney } from "@/lib/accounting";
-import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
+import { claimIdempotencyGuard } from "@/lib/idempotency";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { validateSaleBillCommit } from "@/lib/sale-bill-helpers";
 import { commitSaleBillSchema, formatZodError } from "@/lib/validation";
@@ -17,14 +23,33 @@ export async function POST(request: Request) {
   const { session, error } = await requireApiSession();
   if (error) return error;
 
+  let guardRelease: (() => void) | null = null;
   try {
-    const rawBody = await request.json();
-    const parsed = commitSaleBillSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = commitSaleBillSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }
 
     const data = parsed.data;
+    const guard = claimIdempotencyGuard({
+      tenantId: session.tenantId,
+      scope: "sales:commit-bill",
+      idempotencyKey: request.headers.get("x-idempotency-key"),
+      fingerprintPayload: {
+        customerName: data.customerName || "",
+        invoiceNumber: data.invoiceNumber || "",
+        billDate: data.billDate || "",
+        items: data.items,
+      },
+      fingerprintTtlMs: 30_000,
+    });
+    if (!guard.ok) {
+      return jsonError(guard.error, 409);
+    }
+    guardRelease = guard.release;
     const db = await getDb();
     const initialOverview = await db.getTenantOverview(session.tenantId, session.userId);
     if (!initialOverview) {
@@ -36,6 +61,7 @@ export async function POST(request: Request) {
       tenantItems: initialOverview.items,
     });
     if (!validation.ok) {
+      guardRelease?.();
       return jsonError(validation.error, 400);
     }
 
@@ -92,6 +118,7 @@ export async function POST(request: Request) {
       { status: 201 },
     );
   } catch (err) {
+    guardRelease?.();
     return safeApiError(
       err,
       "Failed to commit customer sale bill.",

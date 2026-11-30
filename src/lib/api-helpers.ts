@@ -1,10 +1,26 @@
 import { NextResponse } from "next/server";
 import { getSessionFromCookies } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { stripMongoOperators } from "@/lib/sanitize";
 import type { SessionPayload, User } from "@/types/domain";
 
 export function jsonError(message: string, status = 400) {
   return NextResponse.json({ error: message }, { status });
+}
+
+/**
+ * Parse a JSON request body safely and strip MongoDB operator keys ($gt, $ne, $where, etc.)
+ * before any schema validation or database logic executes.
+ */
+export async function readSafeJsonBody(
+  request: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false; error: NextResponse }> {
+  try {
+    const raw = await request.json();
+    return { ok: true, data: stripMongoOperators(raw) };
+  } catch {
+    return { ok: false, error: jsonError("Invalid JSON request body.", 400) };
+  }
 }
 
 /**

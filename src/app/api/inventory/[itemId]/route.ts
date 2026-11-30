@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { parseOptionalPrice } from "@/lib/accounting";
-import { jsonError, requireApiSession, requireRole, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  requireRole,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { formatZodError, itemIdSchema, updateItemSchema } from "@/lib/validation";
@@ -67,8 +73,10 @@ export async function PATCH(
       return jsonError("Invalid inventory item ID.", 400);
     }
 
-    const rawBody = await request.json();
-    const parsed = updateItemSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = updateItemSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }

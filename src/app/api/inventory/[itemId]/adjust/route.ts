@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
-import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
+import { claimIdempotencyGuard } from "@/lib/idempotency";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { adjustStockSchema, formatZodError, itemIdSchema } from "@/lib/validation";
 
@@ -18,6 +24,7 @@ export async function POST(
   const { session, error } = await requireApiSession();
   if (error) return error;
 
+  let guardRelease: (() => void) | null = null;
   try {
     const { itemId } = await context.params;
     const validId = itemIdSchema.safeParse(itemId);
@@ -25,11 +32,25 @@ export async function POST(
       return jsonError("Invalid inventory item ID.", 400);
     }
 
-    const rawBody = await request.json();
-    const parsed = adjustStockSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = adjustStockSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }
+
+    const guard = claimIdempotencyGuard({
+      tenantId: session.tenantId,
+      scope: "inventory:adjust",
+      idempotencyKey: request.headers.get("x-idempotency-key"),
+      fingerprintPayload: { itemId: validId.data, ...parsed.data },
+      fingerprintTtlMs: 8_000,
+    });
+    if (!guard.ok) {
+      return jsonError(guard.error, 409);
+    }
+    guardRelease = guard.release;
 
     const db = await getDb();
     const result = await db.adjustInventoryStock({
@@ -48,6 +69,7 @@ export async function POST(
       overview,
     });
   } catch (err) {
+    guardRelease?.();
     return safeApiError(
       err,
       "Failed to adjust stock.",

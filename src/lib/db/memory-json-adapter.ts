@@ -476,14 +476,9 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
       const existingSkus = new Set(tenantItems.map((i) => i.sku.toUpperCase()));
 
       const rawSku = (input.sku ?? "").trim().toUpperCase();
-      const sku =
-        !rawSku || rawSku.endsWith("-")
-          ? generateUniqueSku(rawSku || tenant?.skuPrefix || "SKU", existingSkus)
-          : rawSku;
+      const normName = input.name.trim().toLowerCase();
+      const normBrand = input.brand.trim().toLowerCase();
 
-      if (existingSkus.has(sku)) {
-        throw new Error(`SKU "${sku}" already exists in your inventory.`);
-      }
       if (!input.name.trim()) {
         throw new Error("Item name is required.");
       }
@@ -493,13 +488,66 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
       if (!Number.isFinite(input.unitCostPrice) || input.unitCostPrice < 0) {
         throw new Error("Unit cost price must be a non-negative number.");
       }
-      const targetSalePrice = parseOptionalPrice(input.targetSalePrice);
 
       const tenantLedger = db.ledger.filter((l) => l.tenantId === input.tenantId);
       const currentInvValue = computeInventoryAssetValue(tenantItems);
       const currentReceivable = computeRunningReceivableBalance(tenantLedger);
-
       const nowIso = new Date().toISOString();
+
+      const existingMatch = tenantItems.find(
+        (it) =>
+          (rawSku && !rawSku.endsWith("-") && it.sku.toUpperCase() === rawSku) ||
+          (it.categoryId === input.categoryId &&
+            it.name.trim().toLowerCase() === normName &&
+            it.brand.trim().toLowerCase() === normBrand),
+      );
+
+      if (existingMatch) {
+        if (input.qtyOnHand <= 0) {
+          throw new Error(
+            `Matching SKU "${existingMatch.sku}" (${existingMatch.name}) already exists in your inventory.`,
+          );
+        }
+        const calc = computeRestockValues({
+          item: existingMatch,
+          addedQty: input.qtyOnHand,
+          unitCostPrice: input.unitCostPrice,
+          currentInventoryAssetValue: currentInvValue,
+        });
+        existingMatch.qtyOnHand = calc.newQtyOnHand;
+        existingMatch.unitCostPrice = calc.newUnitCostPrice;
+        existingMatch.updatedAt = nowIso;
+
+        const ledgerEntry: LedgerEntry = {
+          id: newId("led"),
+          tenantId: input.tenantId,
+          type: "STOCK_IN",
+          itemId: existingMatch.id,
+          itemSku: existingMatch.sku,
+          itemName: existingMatch.name,
+          itemBrand: existingMatch.brand,
+          quantity: input.qtyOnHand,
+          unitCostPrice: roundMoney(input.unitCostPrice),
+          inventoryCostDelta: calc.costAddition,
+          receivableDelta: 0,
+          inventoryCostBalanceAfter: calc.newInventoryAssetValue,
+          receivableBalanceAfter: currentReceivable,
+          reference: `RST-${Date.now().toString().slice(-5)}`,
+          notes: "Merged quantity into matching existing SKU (duplicate prevented)",
+          createdByUserId: input.userId,
+          createdAt: nowIso,
+        };
+        db.ledger.push(ledgerEntry);
+        this.persist();
+        return { item: { ...existingMatch }, ledgerEntry };
+      }
+
+      const sku =
+        !rawSku || rawSku.endsWith("-")
+          ? generateUniqueSku(rawSku || tenant?.skuPrefix || "SKU", existingSkus)
+          : rawSku;
+      const targetSalePrice = parseOptionalPrice(input.targetSalePrice);
+
       const item: InventoryItem = {
         id: newId("itm"),
         tenantId: input.tenantId,
@@ -1121,13 +1169,24 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
 
         const normSku = norm.skuOrModel.trim().toUpperCase();
         const normNameLower = norm.itemName.trim().toLowerCase();
+        const normCatLower = norm.category.trim().toLowerCase();
+        const catSlug = slugifyCategory(norm.category) || "general";
+        const matchedCat = db.categories.find(
+          (c) =>
+            c.tenantId === input.tenantId &&
+            (c.slug === catSlug || c.name.trim().toLowerCase() === normCatLower),
+        );
 
         const existingItem = db.items.find(
           (i) =>
             i.tenantId === input.tenantId &&
             !i.isDeleted &&
             ((normSku && i.sku.toUpperCase() === normSku) ||
-              i.name.trim().toLowerCase() === normNameLower),
+              (i.name.trim().toLowerCase() === normNameLower &&
+                (!matchedCat || i.categoryId === matchedCat.id)) ||
+              (i.brand.trim() &&
+                `${i.brand.trim().toLowerCase()} ${i.name.trim().toLowerCase()}` ===
+                  normNameLower)),
         );
 
         if (existingItem) {

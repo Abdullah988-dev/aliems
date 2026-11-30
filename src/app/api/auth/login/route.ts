@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { jsonError, safeApiError } from "@/lib/api-helpers";
+import { jsonError, readSafeJsonBody, safeApiError } from "@/lib/api-helpers";
 import { hashPassword, setSessionCookie, verifyPassword } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { checkRateLimit, enforceAuthRateLimit, rateLimitExceededResponse } from "@/lib/rate-limit";
@@ -10,14 +10,10 @@ export async function POST(request: Request) {
   if (rateBlocked) return rateBlocked;
 
   try {
-    let rawBody: unknown;
-    try {
-      rawBody = await request.json();
-    } catch {
-      return jsonError("Invalid JSON request body.", 400);
-    }
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
 
-    const parsed = loginSchema.safeParse(rawBody);
+    const parsed = loginSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }
@@ -43,7 +39,7 @@ export async function POST(request: Request) {
     const db = await getDb();
     const user = await db.findUserByEmail(email);
     if (!user || !verifyPassword(password, user.passwordHash)) {
-      return jsonError("Invalid email or password.", 401);
+      return jsonError("Invalid credentials.", 401);
     }
 
     // Re-hash with bcrypt(12) on the fly if stored hash was legacy format

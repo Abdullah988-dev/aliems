@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { jsonError, safeApiError } from "@/lib/api-helpers";
+import { jsonError, readSafeJsonBody, safeApiError } from "@/lib/api-helpers";
 import { hashPassword, setSessionCookie } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { enforceAuthRateLimit } from "@/lib/rate-limit";
@@ -10,14 +10,10 @@ export async function POST(request: Request) {
   if (rateBlocked) return rateBlocked;
 
   try {
-    let rawBody: unknown;
-    try {
-      rawBody = await request.json();
-    } catch {
-      return jsonError("Invalid JSON request body.", 400);
-    }
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
 
-    const parsed = registerSchema.safeParse(rawBody);
+    const parsed = registerSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }

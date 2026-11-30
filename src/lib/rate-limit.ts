@@ -96,13 +96,13 @@ export function rateLimitExceededResponse(
   );
 }
 
-/** Strict auth rate limiter: max 5 requests per 15 minutes per IP + endpoint. */
+/** Strict auth rate limiter: max 10 requests per 15 minutes per IP + endpoint. */
 export function enforceAuthRateLimit(request: Request, action: string): NextResponse | null {
   if (process.env.NODE_ENV === "test") return null;
   const ip = getClientIp(request);
   const res = checkRateLimit({
     key: `auth:${action}:${ip}`,
-    limit: 5,
+    limit: 10,
     windowMs: 15 * 60 * 1000,
   });
   if (!res.allowed) {

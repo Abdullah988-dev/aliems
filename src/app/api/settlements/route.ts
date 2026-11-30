@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
-import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
+import { claimIdempotencyGuard } from "@/lib/idempotency";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { formatZodError, settlementSchema } from "@/lib/validation";
 
@@ -15,14 +21,29 @@ export async function POST(request: Request) {
   const { session, error } = await requireApiSession();
   if (error) return error;
 
+  let guardRelease: (() => void) | null = null;
   try {
-    const rawBody = await request.json();
-    const parsed = settlementSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = settlementSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }
 
     const data = parsed.data;
+    const guard = claimIdempotencyGuard({
+      tenantId: session.tenantId,
+      scope: "settlements:post",
+      idempotencyKey: request.headers.get("x-idempotency-key"),
+      fingerprintPayload: data,
+      fingerprintTtlMs: 12_000,
+    });
+    if (!guard.ok) {
+      return jsonError(guard.error, 409);
+    }
+    guardRelease = guard.release;
+
     const db = await getDb();
     const result = await db.recordWeeklySettlement({
       tenantId: session.tenantId,
@@ -45,6 +66,7 @@ export async function POST(request: Request) {
       { status: 201 },
     );
   } catch (err) {
+    guardRelease?.();
     return safeApiError(
       err,
       "Failed to record weekly settlement.",

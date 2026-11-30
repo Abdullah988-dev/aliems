@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
 import { parseOptionalPrice } from "@/lib/accounting";
-import { jsonError, requireApiSession, safeApiError } from "@/lib/api-helpers";
+import {
+  jsonError,
+  readSafeJsonBody,
+  requireApiSession,
+  safeApiError,
+} from "@/lib/api-helpers";
 import { getDb } from "@/lib/db";
+import { claimIdempotencyGuard } from "@/lib/idempotency";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { createItemSchema, formatZodError } from "@/lib/validation";
 
@@ -16,14 +22,27 @@ export async function POST(request: Request) {
   const { session, error } = await requireApiSession();
   if (error) return error;
 
+  let guardRelease: (() => void) | null = null;
   try {
-    const rawBody = await request.json();
-    const parsed = createItemSchema.safeParse(rawBody);
+    const bodyRes = await readSafeJsonBody(request);
+    if (!bodyRes.ok) return bodyRes.error;
+
+    const parsed = createItemSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return jsonError(formatZodError(parsed.error), 400);
     }
 
     const data = parsed.data;
+    const guard = claimIdempotencyGuard({
+      tenantId: session.tenantId,
+      scope: "inventory:create",
+      idempotencyKey: request.headers.get("x-idempotency-key"),
+      fingerprintPayload: data,
+    });
+    if (!guard.ok) {
+      return jsonError(guard.error, 409);
+    }
+    guardRelease = guard.release;
     const db = await getDb();
 
     let categoryId = data.categoryId || "";
@@ -54,6 +73,7 @@ export async function POST(request: Request) {
     const overview = await db.getTenantOverview(session.tenantId, session.userId);
     return NextResponse.json({ item: result.item, overview }, { status: 201 });
   } catch (err) {
+    guardRelease?.();
     return safeApiError(err, "Failed to create inventory item.", 400, "POST /api/inventory");
   }
 }

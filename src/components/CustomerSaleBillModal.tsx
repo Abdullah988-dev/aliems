@@ -258,6 +258,7 @@ export function CustomerSaleBillModal({
 
   async function handleCommitAllSales(e: React.FormEvent) {
     e.preventDefault();
+    if (committing) return;
     if (summary.hasValidationIssue) {
       setError(
         "Ensure every row is matched to an active SKU and requested quantities do not exceed available stock.",
@@ -268,9 +269,17 @@ export function CustomerSaleBillModal({
     setError(null);
     setCommitting(true);
     try {
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `sbill_${Date.now()}`;
+
       const res = await fetch("/api/sales/commit-bill", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           customerName: customerName.trim() || "Walk-in Customer",
           customerPhone: customerPhone.trim() || undefined,
