@@ -2176,5 +2176,26 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
     );
     expect(ovA!.auditLogs!.length).toBeGreaterThanOrEqual(4);
     expect(ovA!.auditLogs!.every((a) => a.actorEmail === shopA.user.email)).toBe(true);
+
+    // Owner Delete on Settlement & Sale reverses stock/receivable impact and logs DELETE audit entries
+    const delStl = await db.deleteWeeklySettlement({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      settlementId: stl.settlement.id,
+    });
+    expect(delStl.auditLog.action).toBe("DELETE");
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.metrics.runningReceivableBalance).toBe(20000);
+
+    const delSale = await db.deleteLedgerEntry({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      entryId: saleRes.ledgerEntry.id,
+    });
+    expect(delSale.auditLog.action).toBe("DELETE");
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.items.find((i) => i.id === sku2.item.id)?.qtyOnHand).toBe(5);
+    expect(ovA!.metrics.runningReceivableBalance).toBe(0);
+    expect(ovA!.auditLogs!.filter((a) => a.action === "DELETE").length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -7,6 +7,7 @@ import {
   Loader2,
   Pencil,
   ShieldCheck,
+  Trash2,
   X,
 } from "lucide-react";
 import { roundMoney } from "@/lib/accounting";
@@ -46,6 +47,8 @@ export function TransactionEditModal({
   onClose,
 }: TransactionEditModalProps) {
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Common + ledger/sale fields
@@ -72,6 +75,8 @@ export function TransactionEditModal({
     if (!target) return;
     setError(null);
     setSaving(false);
+    setDeleting(false);
+    setConfirmDelete(false);
 
     if (target.kind === "ledger") {
       const e = target.entry;
@@ -115,11 +120,11 @@ export function TransactionEditModal({
   useEffect(() => {
     if (!target) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !saving) onClose();
+      if (e.key === "Escape" && !saving && !deleting) onClose();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, saving, onClose]);
+  }, [target, saving, deleting, onClose]);
 
   const saleImpactPreview = useMemo(() => {
     if (!target || target.kind !== "ledger") return null;
@@ -206,6 +211,45 @@ export function TransactionEditModal({
   }, [target, suppliers, selectedSupplierId, partyName, amountInput]);
 
   if (!target) return null;
+
+  async function handleDeleteRecord() {
+    if (!target || deleting || saving) return;
+    setError(null);
+    setDeleting(true);
+    try {
+      const url =
+        target.kind === "ledger"
+          ? `/api/ledger/${target.entry.id}`
+          : target.kind === "settlement"
+            ? `/api/settlements/${target.settlement.id}`
+            : `/api/supplier-payments/${target.payment.id}`;
+
+      const res = await fetch(url, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.overview) {
+        throw new Error(data.error || "Failed to delete transaction record.");
+      }
+
+      onOverviewUpdate(data.overview as TenantOverview);
+      const label =
+        target.kind === "ledger"
+          ? target.entry.reference
+          : target.kind === "settlement"
+            ? target.settlement.reference
+            : target.payment.partyName;
+      onSuccess(
+        `Deleted record (${label}), reversed stock/balance impact, and logged deletion in Audit Trail.`,
+      );
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete transaction record.",
+      );
+      setConfirmDelete(false);
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -799,32 +843,77 @@ export function TransactionEditModal({
           )}
 
           {/* Footer Buttons */}
-          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:items-center sm:justify-end">
-            <button
-              type="button"
-              disabled={saving}
-              onClick={onClose}
-              className="neu-btn min-h-[42px] rounded-xl px-4 text-xs font-medium text-ink"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={saving || Boolean(saleImpactPreview?.insufficient)}
-              className="neu-btn-primary inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl px-5 text-xs font-semibold disabled:opacity-50"
-            >
-              {saving ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Recalculating &amp; Saving...
-                </>
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              {confirmDelete ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={deleting || saving}
+                    onClick={handleDeleteRecord}
+                    className="neu-btn-danger inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {deleting ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Deleting...
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Confirm Delete
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setConfirmDelete(false)}
+                    className="neu-btn min-h-[40px] rounded-xl px-3 text-xs text-ink-secondary"
+                  >
+                    Keep
+                  </button>
+                </div>
               ) : (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Save Changes &amp; Recalculate
-                </>
+                <button
+                  type="button"
+                  disabled={saving || deleting}
+                  onClick={() => setConfirmDelete(true)}
+                  className="neu-btn-danger inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-medium sm:w-auto"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
               )}
-            </button>
+            </div>
+
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center">
+              <button
+                type="button"
+                disabled={saving || deleting}
+                onClick={onClose}
+                className="neu-btn min-h-[42px] rounded-xl px-4 text-xs font-medium text-ink"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving || deleting || Boolean(saleImpactPreview?.insufficient)}
+                className="neu-btn-primary inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl px-5 text-xs font-semibold disabled:opacity-50"
+              >
+                {saving ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Recalculating &amp; Saving...
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Save Changes &amp; Recalculate
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </form>

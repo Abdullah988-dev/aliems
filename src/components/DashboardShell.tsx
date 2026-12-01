@@ -13,6 +13,7 @@ import {
   ReceiptText,
   ScanLine,
   Settings,
+  Trash2,
   Wallet,
   X,
 } from "lucide-react";
@@ -23,6 +24,7 @@ import { ExpenseSlipScannerModal } from "@/components/ExpenseSlipScannerModal";
 import { ExpensesPanel } from "@/components/ExpensesPanel";
 import { InventoryManager } from "@/components/InventoryManager";
 import { LedgerSettlementPanel } from "@/components/LedgerSettlementPanel";
+import { LiquidGlassModal } from "@/components/LiquidGlassModal";
 import { QuickCommandBar } from "@/components/QuickCommandBar";
 import { SaleDispatchPanel } from "@/components/SaleDispatchPanel";
 import { ThemeToggle } from "@/components/ThemeProvider";
@@ -34,7 +36,7 @@ import { WorkspaceSettings } from "@/components/WorkspaceSettings";
 import { consumeFlashToast, type FlashToastPayload } from "@/lib/flash-toast";
 import { formatCurrency, formatDateTime, formatSignedCurrency } from "@/lib/format";
 import { BUSINESS_PRESETS } from "@/lib/presets";
-import type { TenantOverview } from "@/types/domain";
+import type { LedgerEntry, TenantOverview } from "@/types/domain";
 
 export type DashboardTab =
   | "overview"
@@ -63,6 +65,9 @@ export function DashboardShell({
   const [expenseScannerOpen, setExpenseScannerOpen] = useState(false);
   const [editOverviewTarget, setEditOverviewTarget] =
     useState<EditTransactionTarget | null>(null);
+  const [pendingOverviewDelete, setPendingOverviewDelete] =
+    useState<LedgerEntry | null>(null);
+  const [deletingOverview, setDeletingOverview] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -544,6 +549,62 @@ export function DashboardShell({
           onClose={() => setEditOverviewTarget(null)}
         />
 
+        <LiquidGlassModal
+          open={pendingOverviewDelete !== null}
+          busy={deletingOverview}
+          tone="danger"
+          title="Delete Transaction & Reverse Stock / Balance"
+          description="Only owners can delete posted transactions. Deleting this entry automatically reverses its inventory/receivable impact, recalculates running balances, and logs the deletion in the Audit Trail."
+          details={
+            pendingOverviewDelete
+              ? [
+                  { label: "Reference", value: pendingOverviewDelete.reference },
+                  { label: "Type", value: pendingOverviewDelete.type },
+                  {
+                    label: "Item / Party",
+                    value:
+                      pendingOverviewDelete.itemName ||
+                      pendingOverviewDelete.partyName ||
+                      "—",
+                  },
+                ]
+              : []
+          }
+          confirmLabel="Confirm Delete"
+          onConfirm={async () => {
+            if (!pendingOverviewDelete || deletingOverview) return;
+            setDeletingOverview(true);
+            try {
+              const res = await fetch(`/api/ledger/${pendingOverviewDelete.id}`, {
+                method: "DELETE",
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok || !data.overview) {
+                throw new Error(data.error || "Failed to delete transaction.");
+              }
+              onOverviewUpdate(data.overview as TenantOverview);
+              setFlashToastState({
+                kind: "success",
+                message: `Deleted record (${pendingOverviewDelete.reference}), reversed stock/balance impact, and logged deletion in Audit Trail.`,
+              });
+              setPendingOverviewDelete(null);
+            } catch (err) {
+              setFlashToastState({
+                kind: "error",
+                message:
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to delete transaction.",
+              });
+            } finally {
+              setDeletingOverview(false);
+            }
+          }}
+          onCancel={() => {
+            if (!deletingOverview) setPendingOverviewDelete(null);
+          }}
+        />
+
         {activeTab === "overview" && (
           <div className="space-y-6">
             <CustomerSaleBillModal
@@ -649,7 +710,7 @@ export function DashboardShell({
                         </th>
                         {user.role === "owner" && (
                           <th className="whitespace-nowrap px-3 py-2.5 text-right">
-                            Edit
+                            Edit / Delete
                           </th>
                         )}
                       </tr>
@@ -728,17 +789,28 @@ export function DashboardShell({
                             </td>
                             {user.role === "owner" && (
                               <td className="whitespace-nowrap px-3 py-2.5 text-right">
-                                <button
-                                  type="button"
-                                  aria-label={`Edit entry ${entry.reference}`}
-                                  title="Edit transaction"
-                                  onClick={() =>
-                                    setEditOverviewTarget({ kind: "ledger", entry })
-                                  }
-                                  className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-accent hover:text-ink"
-                                >
-                                  <Pencil className="h-3.5 w-3.5" />
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    aria-label={`Edit entry ${entry.reference}`}
+                                    title="Edit transaction"
+                                    onClick={() =>
+                                      setEditOverviewTarget({ kind: "ledger", entry })
+                                    }
+                                    className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-accent hover:text-ink"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete entry ${entry.reference}`}
+                                    title="Delete transaction & reverse impact"
+                                    onClick={() => setPendingOverviewDelete(entry)}
+                                    className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:text-rose-400"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
                               </td>
                             )}
                           </tr>
