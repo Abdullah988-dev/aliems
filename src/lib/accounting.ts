@@ -221,3 +221,60 @@ export function computeWeeklyMetrics(params: {
     totalSupplierPayable,
   };
 }
+
+/**
+ * Chronologically recompute running inventory cost balances and running receivable balances
+ * across all ledger entries and synchronize before/after snapshots on weekly settlements.
+ */
+export function recalculateLedgerAndSettlementSnapshots(
+  ledger: LedgerEntry[],
+  settlements: WeeklySettlement[],
+): {
+  ledger: LedgerEntry[];
+  settlements: WeeklySettlement[];
+} {
+  const ascLedger = [...ledger]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map((entry) => ({ ...entry }));
+
+  let invBalance = 0;
+  let recBalance = 0;
+  const settlementByLedgerKey = new Map<string, LedgerEntry>();
+  const settlementByRef = new Map<string, LedgerEntry>();
+
+  for (const entry of ascLedger) {
+    invBalance = roundMoney(invBalance + entry.inventoryCostDelta);
+    recBalance = roundMoney(recBalance + entry.receivableDelta);
+    entry.inventoryCostBalanceAfter = invBalance;
+    entry.receivableBalanceAfter = recBalance;
+
+    if (entry.type === "WEEKLY_SETTLEMENT") {
+      settlementByLedgerKey.set(`${entry.reference}|${entry.createdAt}`, entry);
+      if (entry.reference) {
+        settlementByRef.set(entry.reference, entry);
+      }
+    }
+  }
+
+  const nextSettlements = settlements.map((stl) => {
+    const matched =
+      settlementByLedgerKey.get(`${stl.reference}|${stl.createdAt}`) ??
+      settlementByRef.get(stl.reference);
+    if (!matched) {
+      return { ...stl };
+    }
+    const after = matched.receivableBalanceAfter;
+    const before = roundMoney(after - matched.receivableDelta);
+    return {
+      ...stl,
+      settledAmount: roundMoney(Math.abs(matched.receivableDelta)) || stl.settledAmount,
+      receivableBefore: before,
+      receivableAfter: after,
+    };
+  });
+
+  return {
+    ledger: ascLedger,
+    settlements: nextSettlements,
+  };
+}

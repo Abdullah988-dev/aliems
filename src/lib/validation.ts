@@ -330,6 +330,72 @@ export const archiveWeekCycleSchema = z
   })
   .strict();
 
+export const editLedgerEntrySchema = z
+  .object({
+    itemId: idString("Item SKU ID").optional(),
+    quantity: nonNegativeInt("Quantity")
+      .refine((n) => n >= 1, {
+        message: "Quantity must be at least 1.",
+      })
+      .optional(),
+    unitSalePrice: nonNegativeNumber("Unit sale price").optional(),
+    unitCostPrice: nonNegativeNumber("Unit cost price").optional(),
+    settledAmount: nonNegativeNumber("Settlement amount")
+      .refine((n) => n > 0, {
+        message: "Settlement amount must be greater than zero.",
+      })
+      .optional(),
+    partyName: optionalSafeText(120),
+    date: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD.")
+      .optional(),
+    reference: optionalSafeText(60),
+    notes: optionalSafeText(240),
+  })
+  .strict();
+
+export const editSettlementSchema = z
+  .object({
+    settledAmount: nonNegativeNumber("Settlement amount").refine((n) => n > 0, {
+      message: "Settlement amount must be greater than zero.",
+    }),
+    weekLabel: optionalSafeText(60),
+    recipientName: optionalSafeText(120),
+    settlementMethod: z
+      .enum(["bank_transfer", "cash_handover", "cheque", "other"])
+      .optional(),
+    date: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD.")
+      .optional(),
+    reference: optionalSafeText(60),
+    notes: optionalSafeText(240),
+  })
+  .strict();
+
+export const updateSupplierPaymentSchema = z
+  .object({
+    supplierId: z
+      .union([idString("Supplier ID"), z.literal(""), z.null(), z.undefined()])
+      .transform((v) => (typeof v === "string" && v.trim() ? v.trim() : undefined))
+      .optional(),
+    partyName: safeText(1, 120, "Supplier / Party name"),
+    amount: nonNegativeNumber("Payment amount").refine((n) => n > 0, {
+      message: "Payment amount must be greater than zero.",
+    }),
+    paymentDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Payment date must be YYYY-MM-DD.")
+      .optional(),
+    paymentMode: z.enum(["Cash", "Bank / Online"]).default("Cash"),
+    notes: optionalSafeText(240),
+  })
+  .strict();
+
 export const commitSaleBillSchema = z
   .object({
     customerName: optionalSafeText(120),

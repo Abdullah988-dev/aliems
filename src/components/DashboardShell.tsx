@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Pencil,
   ReceiptText,
   ScanLine,
   Settings,
@@ -25,6 +26,10 @@ import { LedgerSettlementPanel } from "@/components/LedgerSettlementPanel";
 import { QuickCommandBar } from "@/components/QuickCommandBar";
 import { SaleDispatchPanel } from "@/components/SaleDispatchPanel";
 import { ThemeToggle } from "@/components/ThemeProvider";
+import {
+  TransactionEditModal,
+  type EditTransactionTarget,
+} from "@/components/TransactionEditModal";
 import { WorkspaceSettings } from "@/components/WorkspaceSettings";
 import { consumeFlashToast, type FlashToastPayload } from "@/lib/flash-toast";
 import { formatCurrency, formatDateTime, formatSignedCurrency } from "@/lib/format";
@@ -56,6 +61,8 @@ export function DashboardShell({
   const [flashToast, setFlashToastState] = useState<FlashToastPayload | null>(null);
   const [saleScannerOpen, setSaleScannerOpen] = useState(false);
   const [expenseScannerOpen, setExpenseScannerOpen] = useState(false);
+  const [editOverviewTarget, setEditOverviewTarget] =
+    useState<EditTransactionTarget | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -78,6 +85,7 @@ export function DashboardShell({
     expenses = [],
     weeklyCycles = [],
     supplierPayments = [],
+    auditLogs = [],
     storageMode,
   } = overview;
 
@@ -524,6 +532,18 @@ export function DashboardShell({
           onClose={() => setExpenseScannerOpen(false)}
         />
 
+        <TransactionEditModal
+          target={editOverviewTarget}
+          currency={tenant.currency}
+          items={items}
+          suppliers={suppliers}
+          onOverviewUpdate={onOverviewUpdate}
+          onSuccess={(message) =>
+            setFlashToastState({ kind: "success", message })
+          }
+          onClose={() => setEditOverviewTarget(null)}
+        />
+
         {activeTab === "overview" && (
           <div className="space-y-6">
             <CustomerSaleBillModal
@@ -627,6 +647,11 @@ export function DashboardShell({
                         <th className="whitespace-nowrap px-4 py-2.5 text-right">
                           Receivable
                         </th>
+                        {user.role === "owner" && (
+                          <th className="whitespace-nowrap px-3 py-2.5 text-right">
+                            Edit
+                          </th>
+                        )}
                       </tr>
                     </thead>
                     <tbody className="glass-tbody">
@@ -701,13 +726,28 @@ export function DashboardShell({
                                     tenant.currency,
                                   )}
                             </td>
+                            {user.role === "owner" && (
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  aria-label={`Edit entry ${entry.reference}`}
+                                  title="Edit transaction"
+                                  onClick={() =>
+                                    setEditOverviewTarget({ kind: "ledger", entry })
+                                  }
+                                  className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-accent hover:text-ink"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            )}
                           </tr>
                         );
                       })}
                       {ledger.length === 0 && (
                         <tr>
                           <td
-                            colSpan={4}
+                            colSpan={user.role === "owner" ? 5 : 4}
                             className="px-4 py-6 text-center text-xs text-ink-muted"
                           >
                             No ledger entries yet. Add stock or dispatch a sale to begin.
@@ -760,6 +800,7 @@ export function DashboardShell({
             settlements={settlements}
             weeklyCycles={weeklyCycles}
             supplierPayments={supplierPayments}
+            auditLogs={auditLogs}
             onOverviewUpdate={onOverviewUpdate}
             onOpenSuppliers={() => setActiveTab("bills")}
           />

@@ -8,6 +8,7 @@ import {
   computeWeeklyMetrics,
   getCurrentWeekLabel,
   parseOptionalPrice,
+  recalculateLedgerAndSettlementSnapshots,
   roundMoney,
 } from "@/lib/accounting";
 import type {
@@ -20,6 +21,9 @@ import type {
   CreateItemInput,
   CreateSupplierPaymentInput,
   DatabaseAdapter,
+  EditLedgerEntryInput,
+  EditSupplierPaymentInput,
+  EditWeeklySettlementInput,
   RecordSaleInput,
   RecordSettlementInput,
   RegisterTenantInput,
@@ -33,6 +37,9 @@ import { buildDemoSeedDataset } from "@/lib/db/seed";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
 import { getMondayToSundayCycleBounds } from "@/lib/supplier-payment-helpers";
 import type {
+  AuditActionType,
+  AuditLogEntry,
+  AuditTargetType,
   Category,
   InventoryItem,
   LedgerEntry,
@@ -191,6 +198,8 @@ export class MongoAdapter implements DatabaseAdapter {
         db
           .collection("supplier_payments")
           .createIndex({ tenantId: 1, weekCycleId: 1, paymentDate: -1 }),
+        db.collection("audit_logs").createIndex({ tenantId: 1, id: 1 }, { unique: true }),
+        db.collection("audit_logs").createIndex({ tenantId: 1, createdAt: -1 }),
       ]);
 
       try {
@@ -519,6 +528,8 @@ export class MongoAdapter implements DatabaseAdapter {
 
     const items = rawItems.map(normalizeMongoItem);
     const metrics = computeWeeklyMetrics({ items, ledger, settlements, suppliers });
+    const auditLogs =
+      user.role === "owner" ? await this.listAuditLogs(tenantId, 100) : [];
     const { passwordHash: _ignored, ...safeUser } = user;
     void _ignored;
 
@@ -535,6 +546,7 @@ export class MongoAdapter implements DatabaseAdapter {
       expenses,
       weeklyCycles,
       supplierPayments,
+      auditLogs,
     };
   }
 
@@ -1808,7 +1820,303 @@ export class MongoAdapter implements DatabaseAdapter {
     return entry;
   }
 
-  async deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void> {
+  async listAuditLogs(tenantId: string, limit = 100): Promise<AuditLogEntry[]> {
+    const db = await this.getDb();
+    return db
+      .collection<AuditLogEntry>("audit_logs")
+      .find({ tenantId: String(tenantId) }, { projection: { _id: 0 } })
+      .sort({ createdAt: -1 })
+      .limit(Math.max(1, Math.min(250, limit)))
+      .toArray();
+  }
+
+  private async insertAuditLogMongo(
+    db: Db,
+    params: {
+      tenantId: string;
+      userId?: string;
+      action: AuditActionType;
+      targetType: AuditTargetType;
+      targetId: string;
+      targetReference?: string;
+      summary: string;
+      oldValues: Record<string, unknown>;
+      newValues: Record<string, unknown>;
+    },
+  ): Promise<AuditLogEntry> {
+    const actor = params.userId
+      ? await this.findUserById(params.tenantId, params.userId)
+      : null;
+
+    const entry: AuditLogEntry = {
+      id: newId("aud"),
+      tenantId: String(params.tenantId),
+      action: params.action,
+      targetType: params.targetType,
+      targetId: String(params.targetId),
+      targetReference: params.targetReference,
+      summary: params.summary,
+      actorUserId: params.userId || "system",
+      actorEmail: actor?.email || "owner@workspace",
+      actorName: actor?.fullName || "Owner",
+      oldValues: params.oldValues,
+      newValues: params.newValues,
+      createdAt: new Date().toISOString(),
+    };
+    await db.collection("audit_logs").insertOne({ ...entry });
+    return entry;
+  }
+
+  private async recalculateAndPersistMongoSnapshots(
+    db: Db,
+    tenantId: string,
+  ): Promise<{ ledger: LedgerEntry[]; settlements: WeeklySettlement[] }> {
+    const cleanTenantId = String(tenantId);
+    const [rawLedger, rawSettlements] = await Promise.all([
+      db
+        .collection<LedgerEntry>("ledger")
+        .find({ tenantId: cleanTenantId }, { projection: { _id: 0 } })
+        .toArray(),
+      db
+        .collection<WeeklySettlement>("settlements")
+        .find({ tenantId: cleanTenantId }, { projection: { _id: 0 } })
+        .toArray(),
+    ]);
+
+    const recalculated = recalculateLedgerAndSettlementSnapshots(
+      rawLedger,
+      rawSettlements,
+    );
+
+    if (recalculated.ledger.length > 0) {
+      await db.collection("ledger").bulkWrite(
+        recalculated.ledger.map((l) => ({
+          updateOne: {
+            filter: { tenantId: cleanTenantId, id: l.id },
+            update: {
+              $set: {
+                inventoryCostBalanceAfter: l.inventoryCostBalanceAfter,
+                receivableBalanceAfter: l.receivableBalanceAfter,
+              },
+            },
+          },
+        })),
+      );
+    }
+
+    if (recalculated.settlements.length > 0) {
+      await db.collection("settlements").bulkWrite(
+        recalculated.settlements.map((s) => ({
+          updateOne: {
+            filter: { tenantId: cleanTenantId, id: s.id },
+            update: {
+              $set: {
+                settledAmount: s.settledAmount,
+                receivableBefore: s.receivableBefore,
+                receivableAfter: s.receivableAfter,
+              },
+            },
+          },
+        })),
+      );
+    }
+
+    return recalculated;
+  }
+
+  async editSupplierPayment(
+    input: EditSupplierPaymentInput,
+  ): Promise<{ payment: SupplierPaymentEntry; auditLog: AuditLogEntry }> {
+    const db = await this.getDb();
+    const cleanTenantId = String(input.tenantId);
+    const cleanPaymentId = String(input.paymentId);
+
+    const existing = await db
+      .collection<SupplierPaymentEntry>("supplier_payments")
+      .findOne(
+        { tenantId: cleanTenantId, id: cleanPaymentId },
+        { projection: { _id: 0 } },
+      );
+    if (!existing) {
+      throw new Error("Supplier payment record not found in this workspace.");
+    }
+
+    const rawPartyName = input.partyName.trim();
+    if (!rawPartyName && !input.supplierId) {
+      throw new Error("Supplier / Party name is required.");
+    }
+    const nextAmount = roundMoney(input.amount);
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      throw new Error("Payment amount must be greater than zero.");
+    }
+
+    const oldValues = {
+      supplierId: existing.supplierId ?? null,
+      partyName: existing.partyName,
+      amount: existing.amount,
+      paymentDate: existing.paymentDate,
+      paymentMode: existing.paymentMode,
+      notes: existing.notes || "",
+    };
+
+    const nowIso = new Date().toISOString();
+
+    // Step 1: Reverse prior supplier deduction if previously linked
+    if (existing.supplierId) {
+      const oldSup = await db
+        .collection<SupplierAccount>("suppliers")
+        .findOne(
+          { tenantId: cleanTenantId, id: existing.supplierId },
+          { projection: { _id: 0 } },
+        );
+      if (oldSup) {
+        await db.collection("suppliers").updateOne(
+          { tenantId: cleanTenantId, id: oldSup.id },
+          {
+            $set: {
+              runningBalance: roundMoney(oldSup.runningBalance + existing.amount),
+              updatedAt: nowIso,
+            },
+          },
+        );
+      }
+    }
+
+    // Step 2: Resolve next linked supplier & deduct new amount cleanly
+    let nextSupplier: SupplierAccount | null = null;
+    if (input.supplierId) {
+      nextSupplier = await db
+        .collection<SupplierAccount>("suppliers")
+        .findOne(
+          { tenantId: cleanTenantId, id: String(input.supplierId) },
+          { projection: { _id: 0 } },
+        );
+      if (!nextSupplier) {
+        // Restore old supplier deduction before aborting
+        if (existing.supplierId) {
+          const rollbackSup = await db
+            .collection<SupplierAccount>("suppliers")
+            .findOne(
+              { tenantId: cleanTenantId, id: existing.supplierId },
+              { projection: { _id: 0 } },
+            );
+          if (rollbackSup) {
+            await db.collection("suppliers").updateOne(
+              { tenantId: cleanTenantId, id: rollbackSup.id },
+              { $set: { runningBalance: roundMoney(rollbackSup.runningBalance - existing.amount) } },
+            );
+          }
+        }
+        throw new Error("Selected supplier was not found in this workspace.");
+      }
+    } else if (rawPartyName) {
+      nextSupplier = await db
+        .collection<SupplierAccount>("suppliers")
+        .findOne(
+          { tenantId: cleanTenantId, supplierNameLower: rawPartyName.toLowerCase() },
+          { projection: { _id: 0 } },
+        );
+    }
+
+    const nextPartyName = nextSupplier ? nextSupplier.supplierName : rawPartyName;
+    const nextDate =
+      input.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate)
+        ? input.paymentDate
+        : existing.paymentDate;
+    const nextMode: SupplierPaymentEntry["paymentMode"] =
+      input.paymentMode === "Bank / Online" ? "Bank / Online" : "Cash";
+    const nextNotes = input.notes?.trim() || undefined;
+
+    let balanceBefore: number | undefined;
+    let balanceAfter: number | undefined;
+    if (nextSupplier) {
+      balanceBefore = roundMoney(nextSupplier.runningBalance);
+      balanceAfter = roundMoney(balanceBefore - nextAmount);
+      await db.collection("suppliers").updateOne(
+        { tenantId: cleanTenantId, id: nextSupplier.id },
+        {
+          $set: {
+            runningBalance: balanceAfter,
+            updatedAt: nowIso,
+          },
+        },
+      );
+    }
+
+    const updated: SupplierPaymentEntry = {
+      ...existing,
+      supplierId: nextSupplier?.id,
+      balanceBefore,
+      balanceAfter,
+      partyName: nextPartyName,
+      amount: nextAmount,
+      paymentDate: nextDate,
+      paymentMode: nextMode,
+      notes: nextNotes,
+    };
+
+    await db.collection("supplier_payments").updateOne(
+      { tenantId: cleanTenantId, id: cleanPaymentId },
+      {
+        $set: {
+          supplierId: updated.supplierId ?? null,
+          balanceBefore: updated.balanceBefore ?? null,
+          balanceAfter: updated.balanceAfter ?? null,
+          partyName: updated.partyName,
+          amount: updated.amount,
+          paymentDate: updated.paymentDate,
+          paymentMode: updated.paymentMode,
+          notes: updated.notes ?? null,
+        },
+      },
+    );
+
+    const spayRef = `SPAY-${cleanPaymentId.slice(-5).toUpperCase()}`;
+    const spayLedger = await db
+      .collection<LedgerEntry>("ledger")
+      .findOne({ tenantId: cleanTenantId, reference: spayRef }, { projection: { _id: 0 } });
+    if (spayLedger) {
+      await db.collection("ledger").updateOne(
+        { tenantId: cleanTenantId, id: spayLedger.id },
+        {
+          $set: {
+            partyName: nextPartyName,
+            billDate: nextDate,
+            notes: nextSupplier
+              ? `Outgoing supplier payment (${nextMode}) of ${nextAmount} to ${nextPartyName} (Before: ${balanceBefore} → Remaining: ${balanceAfter})${nextNotes ? ` · ${nextNotes}` : ""}`
+              : `Outgoing supplier payment (${nextMode}) of ${nextAmount} to ${nextPartyName}${nextNotes ? ` · ${nextNotes}` : ""}`,
+          },
+        },
+      );
+    }
+
+    const auditLog = await this.insertAuditLogMongo(db, {
+      tenantId: cleanTenantId,
+      userId: input.userId,
+      action: "EDIT",
+      targetType: "supplier_payment",
+      targetId: cleanPaymentId,
+      targetReference: spayRef,
+      summary: `Edited supplier payment to ${nextPartyName}: ${existing.amount} → ${nextAmount} (${nextMode})`,
+      oldValues,
+      newValues: {
+        supplierId: updated.supplierId ?? null,
+        partyName: updated.partyName,
+        amount: updated.amount,
+        paymentDate: updated.paymentDate,
+        paymentMode: updated.paymentMode,
+        notes: updated.notes || "",
+      },
+    });
+
+    return { payment: updated, auditLog };
+  }
+
+  async deleteSupplierPayment(
+    tenantId: string,
+    paymentId: string,
+    actorUserId?: string,
+  ): Promise<void> {
     const db = await this.getDb();
     const cleanTenantId = String(tenantId);
     const cleanPaymentId = String(paymentId);
@@ -1852,6 +2160,564 @@ export class MongoAdapter implements DatabaseAdapter {
         );
       }
     }
+
+    await this.insertAuditLogMongo(db, {
+      tenantId: cleanTenantId,
+      userId: actorUserId,
+      action: "DELETE",
+      targetType: "supplier_payment",
+      targetId: cleanPaymentId,
+      targetReference: `SPAY-${cleanPaymentId.slice(-5).toUpperCase()}`,
+      summary: `Deleted supplier payment of ${existing.amount} to ${existing.partyName}`,
+      oldValues: {
+        partyName: existing.partyName,
+        amount: existing.amount,
+        paymentDate: existing.paymentDate,
+        paymentMode: existing.paymentMode,
+        supplierId: existing.supplierId ?? null,
+      },
+      newValues: {},
+    });
+  }
+
+  async editLedgerEntry(
+    input: EditLedgerEntryInput,
+  ): Promise<{ ledgerEntry: LedgerEntry; auditLog: AuditLogEntry }> {
+    const db = await this.getDb();
+    const cleanTenantId = String(input.tenantId);
+    const cleanEntryId = String(input.entryId);
+
+    const entry = await db
+      .collection<LedgerEntry>("ledger")
+      .findOne({ tenantId: cleanTenantId, id: cleanEntryId }, { projection: { _id: 0 } });
+    if (!entry) {
+      throw new Error("Ledger entry not found in this workspace.");
+    }
+
+    const oldValues: Record<string, unknown> = {
+      type: entry.type,
+      itemId: entry.itemId ?? null,
+      itemSku: entry.itemSku ?? null,
+      itemName: entry.itemName ?? null,
+      quantity: entry.quantity ?? null,
+      unitCostPrice: entry.unitCostPrice ?? null,
+      unitSalePrice: entry.unitSalePrice ?? null,
+      inventoryCostDelta: entry.inventoryCostDelta,
+      receivableDelta: entry.receivableDelta,
+      partyName: entry.partyName ?? "",
+      reference: entry.reference,
+      notes: entry.notes,
+      date: (entry.billDate || entry.createdAt).slice(0, 10),
+    };
+
+    const originalReference = entry.reference;
+    const originalCreatedAt = entry.createdAt;
+    const nowIso = new Date().toISOString();
+
+    const updated: LedgerEntry = { ...entry };
+
+    if (entry.type === "SALE_DISPATCH") {
+      const oldQty = entry.quantity ?? 1;
+      const nextQty =
+        input.quantity !== undefined
+          ? Math.max(1, Math.round(input.quantity))
+          : oldQty;
+      const oldSalePrice = entry.unitSalePrice ?? 0;
+      const nextSalePrice =
+        input.unitSalePrice !== undefined
+          ? roundMoney(input.unitSalePrice)
+          : oldSalePrice;
+      const nextItemId = input.itemId || entry.itemId;
+      if (!nextItemId) {
+        throw new Error("Sale entry must reference an inventory SKU.");
+      }
+
+      const rawNextItem = await db
+        .collection<InventoryItem>("items")
+        .findOne(
+          { tenantId: cleanTenantId, id: nextItemId, isDeleted: { $ne: true } },
+          { projection: { _id: 0 } },
+        );
+      if (!rawNextItem) {
+        throw new Error("Selected inventory SKU was not found in this workspace.");
+      }
+      const nextItem = normalizeMongoItem(rawNextItem);
+
+      let unitCost = entry.unitCostPrice ?? nextItem.unitCostPrice;
+      if (nextItem.id === entry.itemId) {
+        const stockDelta = oldQty - nextQty; // positive restores stock, negative deducts
+        if (nextItem.qtyOnHand + stockDelta < 0) {
+          throw new Error(
+            `Insufficient stock for ${nextItem.sku} (${nextItem.name}): only ${nextItem.qtyOnHand} left in inventory.`,
+          );
+        }
+        if (stockDelta !== 0) {
+          const filter: Record<string, unknown> = {
+            tenantId: cleanTenantId,
+            id: nextItem.id,
+            isDeleted: { $ne: true },
+          };
+          if (stockDelta < 0) {
+            filter.qtyOnHand = { $gte: Math.abs(stockDelta) };
+          }
+          const stockRes = await db.collection("items").updateOne(filter, {
+            $inc: { qtyOnHand: stockDelta },
+            $set: { updatedAt: nowIso },
+          });
+          if (stockRes.modifiedCount === 0) {
+            throw new Error("Stock level changed concurrently; please retry edit.");
+          }
+        }
+      } else {
+        if (nextItem.qtyOnHand < nextQty) {
+          throw new Error(
+            `Insufficient stock for ${nextItem.sku} (${nextItem.name}): requested ${nextQty}, available ${nextItem.qtyOnHand}.`,
+          );
+        }
+        const deductRes = await db.collection("items").updateOne(
+          {
+            tenantId: cleanTenantId,
+            id: nextItem.id,
+            isDeleted: { $ne: true },
+            qtyOnHand: { $gte: nextQty },
+          },
+          { $inc: { qtyOnHand: -nextQty }, $set: { updatedAt: nowIso } },
+        );
+        if (deductRes.modifiedCount === 0) {
+          throw new Error("Stock level changed concurrently; please retry edit.");
+        }
+        if (entry.itemId && oldQty > 0) {
+          await db.collection("items").updateOne(
+            { tenantId: cleanTenantId, id: entry.itemId },
+            { $inc: { qtyOnHand: oldQty }, $set: { updatedAt: nowIso } },
+          );
+        }
+        unitCost = nextItem.unitCostPrice;
+      }
+
+      updated.itemId = nextItem.id;
+      updated.itemSku = nextItem.sku;
+      updated.itemName = nextItem.name;
+      updated.itemBrand = nextItem.brand;
+      updated.quantity = nextQty;
+      updated.unitCostPrice = unitCost;
+      updated.unitSalePrice = nextSalePrice;
+      updated.inventoryCostDelta = -roundMoney(nextQty * unitCost);
+      updated.receivableDelta = roundMoney(nextQty * nextSalePrice);
+    } else if (
+      (entry.type === "STOCK_IN" || entry.type === "OPENING_STOCK") &&
+      entry.itemId
+    ) {
+      const oldQty = entry.quantity ?? 0;
+      const nextQty =
+        input.quantity !== undefined
+          ? Math.max(1, Math.round(input.quantity))
+          : oldQty;
+      const unitCost =
+        input.unitCostPrice !== undefined
+          ? roundMoney(input.unitCostPrice)
+          : entry.unitCostPrice ?? 0;
+
+      if (nextQty !== oldQty) {
+        const rawItem = await db
+          .collection<InventoryItem>("items")
+          .findOne(
+            { tenantId: cleanTenantId, id: entry.itemId, isDeleted: { $ne: true } },
+            { projection: { _id: 0 } },
+          );
+        if (!rawItem) {
+          throw new Error("Linked inventory SKU was deleted; cannot change quantity.");
+        }
+        const item = normalizeMongoItem(rawItem);
+        const qtyDelta = nextQty - oldQty;
+        if (item.qtyOnHand + qtyDelta < 0) {
+          throw new Error(
+            `Cannot reduce stock-in quantity below zero remaining stock (${item.qtyOnHand} pcs currently left).`,
+          );
+        }
+        const updRes = await db.collection("items").updateOne(
+          {
+            tenantId: cleanTenantId,
+            id: item.id,
+            isDeleted: { $ne: true },
+            ...(qtyDelta < 0 ? { qtyOnHand: { $gte: Math.abs(qtyDelta) } } : {}),
+          },
+          { $inc: { qtyOnHand: qtyDelta }, $set: { updatedAt: nowIso } },
+        );
+        if (updRes.modifiedCount === 0) {
+          throw new Error("Stock level changed concurrently; please retry edit.");
+        }
+      }
+
+      updated.quantity = nextQty;
+      updated.unitCostPrice = unitCost;
+      updated.inventoryCostDelta = roundMoney(nextQty * unitCost);
+    } else if (entry.type === "WEEKLY_SETTLEMENT") {
+      const nextSettled =
+        input.settledAmount !== undefined
+          ? roundMoney(input.settledAmount)
+          : roundMoney(Math.abs(entry.receivableDelta));
+      if (!Number.isFinite(nextSettled) || nextSettled <= 0) {
+        throw new Error("Settlement amount must be greater than zero.");
+      }
+      updated.receivableDelta = -nextSettled;
+    }
+
+    if (input.partyName !== undefined) {
+      updated.partyName = input.partyName.trim() || undefined;
+    }
+    if (input.reference !== undefined && input.reference.trim()) {
+      updated.reference = input.reference.trim();
+    }
+    if (input.notes !== undefined) {
+      updated.notes = input.notes.trim() || entry.notes;
+    }
+    if (input.date && /^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+      updated.billDate = input.date;
+      updated.createdAt = `${input.date}${entry.createdAt.slice(10) || "T12:00:00.000Z"}`;
+    }
+
+    await db.collection("ledger").updateOne(
+      { tenantId: cleanTenantId, id: cleanEntryId },
+      { $set: { ...updated } },
+    );
+
+    if (entry.type === "WEEKLY_SETTLEMENT") {
+      const linkedStl =
+        (await db.collection<WeeklySettlement>("settlements").findOne(
+          {
+            tenantId: cleanTenantId,
+            reference: originalReference,
+            createdAt: originalCreatedAt,
+          },
+          { projection: { _id: 0 } },
+        )) ??
+        (await db.collection<WeeklySettlement>("settlements").findOne(
+          { tenantId: cleanTenantId, reference: originalReference },
+          { projection: { _id: 0 } },
+        ));
+      if (linkedStl) {
+        await db.collection("settlements").updateOne(
+          { tenantId: cleanTenantId, id: linkedStl.id },
+          {
+            $set: {
+              settledAmount: roundMoney(Math.abs(updated.receivableDelta)),
+              recipientName: updated.partyName ?? null,
+              reference: updated.reference,
+              notes: updated.notes,
+              createdAt: updated.createdAt,
+            },
+          },
+        );
+      }
+    }
+
+    const { ledger: recalculated } =
+      await this.recalculateAndPersistMongoSnapshots(db, cleanTenantId);
+    const finalEntry = recalculated.find((l) => l.id === cleanEntryId) ?? updated;
+
+    const auditLog = await this.insertAuditLogMongo(db, {
+      tenantId: cleanTenantId,
+      userId: input.userId,
+      action: "EDIT",
+      targetType: entry.type === "SALE_DISPATCH" ? "sale_dispatch" : "ledger_entry",
+      targetId: cleanEntryId,
+      targetReference: finalEntry.reference,
+      summary: `Edited ${finalEntry.type} (${finalEntry.reference})`,
+      oldValues,
+      newValues: {
+        type: finalEntry.type,
+        itemId: finalEntry.itemId ?? null,
+        itemSku: finalEntry.itemSku ?? null,
+        itemName: finalEntry.itemName ?? null,
+        quantity: finalEntry.quantity ?? null,
+        unitCostPrice: finalEntry.unitCostPrice ?? null,
+        unitSalePrice: finalEntry.unitSalePrice ?? null,
+        inventoryCostDelta: finalEntry.inventoryCostDelta,
+        receivableDelta: finalEntry.receivableDelta,
+        partyName: finalEntry.partyName ?? "",
+        reference: finalEntry.reference,
+        notes: finalEntry.notes,
+        date: (finalEntry.billDate || finalEntry.createdAt).slice(0, 10),
+      },
+    });
+
+    return { ledgerEntry: finalEntry, auditLog };
+  }
+
+  async deleteLedgerEntry(input: {
+    tenantId: string;
+    userId: string;
+    entryId: string;
+  }): Promise<{ auditLog: AuditLogEntry }> {
+    const db = await this.getDb();
+    const cleanTenantId = String(input.tenantId);
+    const cleanEntryId = String(input.entryId);
+
+    const entry = await db
+      .collection<LedgerEntry>("ledger")
+      .findOne({ tenantId: cleanTenantId, id: cleanEntryId }, { projection: { _id: 0 } });
+    if (!entry) {
+      throw new Error("Ledger entry not found in this workspace.");
+    }
+
+    const nowIso = new Date().toISOString();
+    if (entry.type === "SALE_DISPATCH" && entry.itemId && (entry.quantity ?? 0) > 0) {
+      await db.collection("items").updateOne(
+        { tenantId: cleanTenantId, id: entry.itemId },
+        { $inc: { qtyOnHand: entry.quantity ?? 0 }, $set: { updatedAt: nowIso } },
+      );
+    } else if (
+      (entry.type === "STOCK_IN" || entry.type === "OPENING_STOCK") &&
+      entry.itemId &&
+      (entry.quantity ?? 0) > 0
+    ) {
+      const qty = entry.quantity ?? 0;
+      const item = await db
+        .collection<InventoryItem>("items")
+        .findOne(
+          { tenantId: cleanTenantId, id: entry.itemId, isDeleted: { $ne: true } },
+          { projection: { _id: 0 } },
+        );
+      if (item) {
+        if (item.qtyOnHand < qty) {
+          throw new Error(
+            `Cannot delete stock-in record for ${item.sku}: ${qty - item.qtyOnHand} unit(s) already sold.`,
+          );
+        }
+        await db.collection("items").updateOne(
+          { tenantId: cleanTenantId, id: item.id, qtyOnHand: { $gte: qty } },
+          { $inc: { qtyOnHand: -qty }, $set: { updatedAt: nowIso } },
+        );
+      }
+    } else if (entry.type === "WEEKLY_SETTLEMENT") {
+      await db.collection("settlements").deleteOne({
+        tenantId: cleanTenantId,
+        reference: entry.reference,
+        createdAt: entry.createdAt,
+      });
+    }
+
+    await db
+      .collection("ledger")
+      .deleteOne({ tenantId: cleanTenantId, id: cleanEntryId });
+
+    await this.recalculateAndPersistMongoSnapshots(db, cleanTenantId);
+
+    const auditLog = await this.insertAuditLogMongo(db, {
+      tenantId: cleanTenantId,
+      userId: input.userId,
+      action: "DELETE",
+      targetType: entry.type === "SALE_DISPATCH" ? "sale_dispatch" : "ledger_entry",
+      targetId: cleanEntryId,
+      targetReference: entry.reference,
+      summary: `Deleted ${entry.type} (${entry.reference})`,
+      oldValues: {
+        type: entry.type,
+        itemSku: entry.itemSku ?? null,
+        itemName: entry.itemName ?? null,
+        quantity: entry.quantity ?? null,
+        unitSalePrice: entry.unitSalePrice ?? null,
+        inventoryCostDelta: entry.inventoryCostDelta,
+        receivableDelta: entry.receivableDelta,
+        partyName: entry.partyName ?? "",
+      },
+      newValues: {},
+    });
+
+    return { auditLog };
+  }
+
+  async editWeeklySettlement(
+    input: EditWeeklySettlementInput,
+  ): Promise<{ settlement: WeeklySettlement; auditLog: AuditLogEntry }> {
+    const db = await this.getDb();
+    const cleanTenantId = String(input.tenantId);
+    const cleanSettlementId = String(input.settlementId);
+
+    const existing = await db
+      .collection<WeeklySettlement>("settlements")
+      .findOne(
+        { tenantId: cleanTenantId, id: cleanSettlementId },
+        { projection: { _id: 0 } },
+      );
+    if (!existing) {
+      throw new Error("Weekly settlement not found in this workspace.");
+    }
+
+    const nextAmount = roundMoney(input.settledAmount);
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      throw new Error("Settlement amount must be greater than zero.");
+    }
+
+    const oldValues: Record<string, unknown> = {
+      settledAmount: existing.settledAmount,
+      recipientName: existing.recipientName ?? "",
+      settlementMethod: existing.settlementMethod,
+      weekLabel: existing.weekLabel,
+      reference: existing.reference,
+      notes: existing.notes,
+      date: existing.createdAt.slice(0, 10),
+    };
+
+    const nextRecipient =
+      input.recipientName !== undefined
+        ? input.recipientName.trim() || undefined
+        : existing.recipientName;
+    const nextMethod = input.settlementMethod ?? existing.settlementMethod;
+    const nextWeekLabel =
+      input.weekLabel !== undefined && input.weekLabel.trim()
+        ? input.weekLabel.trim()
+        : existing.weekLabel;
+    const nextRef =
+      input.reference !== undefined && input.reference.trim()
+        ? input.reference.trim()
+        : existing.reference;
+    const nextNotes =
+      input.notes !== undefined
+        ? input.notes.trim() || existing.notes
+        : existing.notes;
+    const nextCreatedAt =
+      input.date && /^\d{4}-\d{2}-\d{2}$/.test(input.date)
+        ? `${input.date}${existing.createdAt.slice(10) || "T12:00:00.000Z"}`
+        : existing.createdAt;
+
+    const linkedLedger =
+      (await db.collection<LedgerEntry>("ledger").findOne(
+        {
+          tenantId: cleanTenantId,
+          type: "WEEKLY_SETTLEMENT",
+          reference: existing.reference,
+          createdAt: existing.createdAt,
+        },
+        { projection: { _id: 0 } },
+      )) ??
+      (await db.collection<LedgerEntry>("ledger").findOne(
+        {
+          tenantId: cleanTenantId,
+          type: "WEEKLY_SETTLEMENT",
+          reference: existing.reference,
+        },
+        { projection: { _id: 0 } },
+      ));
+
+    await db.collection("settlements").updateOne(
+      { tenantId: cleanTenantId, id: cleanSettlementId },
+      {
+        $set: {
+          settledAmount: nextAmount,
+          recipientName: nextRecipient ?? null,
+          settlementMethod: nextMethod,
+          weekLabel: nextWeekLabel,
+          reference: nextRef,
+          notes: nextNotes,
+          createdAt: nextCreatedAt,
+        },
+      },
+    );
+
+    if (linkedLedger) {
+      await db.collection("ledger").updateOne(
+        { tenantId: cleanTenantId, id: linkedLedger.id },
+        {
+          $set: {
+            partyName: nextRecipient ?? null,
+            receivableDelta: -nextAmount,
+            reference: nextRef,
+            notes: `${nextNotes} (${nextMethod.replace("_", " ")})`,
+            createdAt: nextCreatedAt,
+          },
+        },
+      );
+    }
+
+    const { settlements: recalculatedSettlements } =
+      await this.recalculateAndPersistMongoSnapshots(db, cleanTenantId);
+    const finalSettlement =
+      recalculatedSettlements.find((s) => s.id === cleanSettlementId) ?? {
+        ...existing,
+        settledAmount: nextAmount,
+        recipientName: nextRecipient,
+        settlementMethod: nextMethod,
+        weekLabel: nextWeekLabel,
+        reference: nextRef,
+        notes: nextNotes,
+        createdAt: nextCreatedAt,
+      };
+
+    const auditLog = await this.insertAuditLogMongo(db, {
+      tenantId: cleanTenantId,
+      userId: input.userId,
+      action: "EDIT",
+      targetType: "settlement",
+      targetId: cleanSettlementId,
+      targetReference: finalSettlement.reference,
+      summary: `Edited weekly settlement (${finalSettlement.reference}): ${existing.settledAmount} → ${finalSettlement.settledAmount}`,
+      oldValues,
+      newValues: {
+        settledAmount: finalSettlement.settledAmount,
+        recipientName: finalSettlement.recipientName ?? "",
+        settlementMethod: finalSettlement.settlementMethod,
+        weekLabel: finalSettlement.weekLabel,
+        reference: finalSettlement.reference,
+        notes: finalSettlement.notes,
+        date: finalSettlement.createdAt.slice(0, 10),
+      },
+    });
+
+    return { settlement: finalSettlement, auditLog };
+  }
+
+  async deleteWeeklySettlement(input: {
+    tenantId: string;
+    userId: string;
+    settlementId: string;
+  }): Promise<{ auditLog: AuditLogEntry }> {
+    const db = await this.getDb();
+    const cleanTenantId = String(input.tenantId);
+    const cleanSettlementId = String(input.settlementId);
+
+    const existing = await db
+      .collection<WeeklySettlement>("settlements")
+      .findOne(
+        { tenantId: cleanTenantId, id: cleanSettlementId },
+        { projection: { _id: 0 } },
+      );
+    if (!existing) {
+      throw new Error("Weekly settlement not found in this workspace.");
+    }
+
+    await db
+      .collection("settlements")
+      .deleteOne({ tenantId: cleanTenantId, id: cleanSettlementId });
+
+    await db.collection("ledger").deleteOne({
+      tenantId: cleanTenantId,
+      type: "WEEKLY_SETTLEMENT",
+      reference: existing.reference,
+      createdAt: existing.createdAt,
+    });
+
+    await this.recalculateAndPersistMongoSnapshots(db, cleanTenantId);
+
+    const auditLog = await this.insertAuditLogMongo(db, {
+      tenantId: cleanTenantId,
+      userId: input.userId,
+      action: "DELETE",
+      targetType: "settlement",
+      targetId: cleanSettlementId,
+      targetReference: existing.reference,
+      summary: `Deleted weekly settlement (${existing.reference}) of ${existing.settledAmount}`,
+      oldValues: {
+        settledAmount: existing.settledAmount,
+        recipientName: existing.recipientName ?? "",
+        settlementMethod: existing.settlementMethod,
+        reference: existing.reference,
+      },
+      newValues: {},
+    });
+
+    return { auditLog };
   }
 
   async archiveWeeklyCycle(input: ArchiveWeeklyCycleInput): Promise<{

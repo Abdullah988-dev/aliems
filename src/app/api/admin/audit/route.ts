@@ -36,6 +36,7 @@ export async function GET(request: Request) {
         supplierCount: overview.suppliers.length,
         ledgerEntriesCount: overview.ledger.length,
       },
+      auditLogs: overview.auditLogs ?? [],
     });
   } catch (err) {
     return safeApiError(

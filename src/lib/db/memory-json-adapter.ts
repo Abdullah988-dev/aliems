@@ -9,6 +9,7 @@ import {
   computeWeeklyMetrics,
   getCurrentWeekLabel,
   parseOptionalPrice,
+  recalculateLedgerAndSettlementSnapshots,
   roundMoney,
 } from "@/lib/accounting";
 import type {
@@ -21,6 +22,9 @@ import type {
   CreateItemInput,
   CreateSupplierPaymentInput,
   DatabaseAdapter,
+  EditLedgerEntryInput,
+  EditSupplierPaymentInput,
+  EditWeeklySettlementInput,
   RecordSaleInput,
   RecordSettlementInput,
   RegisterTenantInput,
@@ -34,6 +38,9 @@ import { buildDemoSeedDataset, type SeedDataset } from "@/lib/db/seed";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
 import { getMondayToSundayCycleBounds } from "@/lib/supplier-payment-helpers";
 import type {
+  AuditActionType,
+  AuditLogEntry,
+  AuditTargetType,
   Category,
   InventoryItem,
   LedgerEntry,
@@ -415,6 +422,14 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         );
 
       const metrics = computeWeeklyMetrics({ items, ledger, settlements, suppliers });
+      const auditLogs =
+        user.role === "owner"
+          ? (db.auditLogs || [])
+              .filter((a) => a.tenantId === tenantId)
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+              .slice(0, 100)
+              .map((a) => ({ ...a }))
+          : [];
       const { passwordHash: _ignored, ...safeUser } = user;
       void _ignored;
 
@@ -431,6 +446,7 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         expenses,
         weeklyCycles,
         supplierPayments,
+        auditLogs,
       };
     });
   }
@@ -1621,7 +1637,219 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
     });
   }
 
-  async deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void> {
+  async listAuditLogs(tenantId: string, limit = 100): Promise<AuditLogEntry[]> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      return (db.auditLogs || [])
+        .filter((a) => a.tenantId === tenantId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, Math.max(1, Math.min(250, limit)))
+        .map((a) => ({ ...a }));
+    });
+  }
+
+  private pushAuditLogMemory(
+    db: SeedDataset,
+    params: {
+      tenantId: string;
+      userId?: string;
+      action: AuditActionType;
+      targetType: AuditTargetType;
+      targetId: string;
+      targetReference?: string;
+      summary: string;
+      oldValues: Record<string, unknown>;
+      newValues: Record<string, unknown>;
+    },
+  ): AuditLogEntry {
+    if (!db.auditLogs) db.auditLogs = [];
+    const actor = params.userId
+      ? db.users.find((u) => u.tenantId === params.tenantId && u.id === params.userId)
+      : undefined;
+
+    const entry: AuditLogEntry = {
+      id: newId("aud"),
+      tenantId: params.tenantId,
+      action: params.action,
+      targetType: params.targetType,
+      targetId: params.targetId,
+      targetReference: params.targetReference,
+      summary: params.summary,
+      actorUserId: params.userId || "system",
+      actorEmail: actor?.email || "owner@workspace",
+      actorName: actor?.fullName || "Owner",
+      oldValues: params.oldValues,
+      newValues: params.newValues,
+      createdAt: new Date().toISOString(),
+    };
+    db.auditLogs.push(entry);
+    return { ...entry };
+  }
+
+  private recalculateTenantSnapshotsMemory(db: SeedDataset, tenantId: string): void {
+    const tenantLedger = db.ledger.filter((l) => l.tenantId === tenantId);
+    const tenantSettlements = db.settlements.filter((s) => s.tenantId === tenantId);
+    const recalculated = recalculateLedgerAndSettlementSnapshots(
+      tenantLedger,
+      tenantSettlements,
+    );
+
+    const ledgerMap = new Map(recalculated.ledger.map((l) => [l.id, l]));
+    for (let i = 0; i < db.ledger.length; i++) {
+      const updated = ledgerMap.get(db.ledger[i].id);
+      if (updated) {
+        db.ledger[i] = updated;
+      }
+    }
+
+    const stlMap = new Map(recalculated.settlements.map((s) => [s.id, s]));
+    for (let i = 0; i < db.settlements.length; i++) {
+      const updated = stlMap.get(db.settlements[i].id);
+      if (updated) {
+        db.settlements[i] = updated;
+      }
+    }
+  }
+
+  async editSupplierPayment(
+    input: EditSupplierPaymentInput,
+  ): Promise<{ payment: SupplierPaymentEntry; auditLog: AuditLogEntry }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.supplierPayments) db.supplierPayments = [];
+      if (!Array.isArray(db.suppliers)) db.suppliers = [];
+
+      const idx = db.supplierPayments.findIndex(
+        (p) => p.tenantId === input.tenantId && p.id === input.paymentId,
+      );
+      if (idx === -1) {
+        throw new Error("Supplier payment record not found in this workspace.");
+      }
+
+      const existing = db.supplierPayments[idx];
+      const rawPartyName = input.partyName.trim();
+      if (!rawPartyName && !input.supplierId) {
+        throw new Error("Supplier / Party name is required.");
+      }
+      const nextAmount = roundMoney(input.amount);
+      if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+        throw new Error("Payment amount must be greater than zero.");
+      }
+
+      const oldValues = {
+        supplierId: existing.supplierId ?? null,
+        partyName: existing.partyName,
+        amount: existing.amount,
+        paymentDate: existing.paymentDate,
+        paymentMode: existing.paymentMode,
+        notes: existing.notes || "",
+      };
+
+      const nowIso = new Date().toISOString();
+
+      // Reverse prior deduction if previously linked
+      let oldSup: SupplierAccount | undefined;
+      if (existing.supplierId) {
+        oldSup = db.suppliers.find(
+          (s) => s.tenantId === input.tenantId && s.id === existing.supplierId,
+        );
+        if (oldSup) {
+          oldSup.runningBalance = roundMoney(oldSup.runningBalance + existing.amount);
+          oldSup.updatedAt = nowIso;
+        }
+      }
+
+      let nextSup: SupplierAccount | undefined;
+      if (input.supplierId) {
+        nextSup = db.suppliers.find(
+          (s) => s.tenantId === input.tenantId && s.id === input.supplierId,
+        );
+        if (!nextSup) {
+          // Rollback
+          if (oldSup) {
+            oldSup.runningBalance = roundMoney(oldSup.runningBalance - existing.amount);
+          }
+          throw new Error("Selected supplier was not found in this workspace.");
+        }
+      } else if (rawPartyName) {
+        const lower = rawPartyName.toLowerCase();
+        nextSup = db.suppliers.find(
+          (s) => s.tenantId === input.tenantId && s.supplierNameLower === lower,
+        );
+      }
+
+      const nextPartyName = nextSup ? nextSup.supplierName : rawPartyName;
+      const nextDate =
+        input.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate)
+          ? input.paymentDate
+          : existing.paymentDate;
+      const nextMode: SupplierPaymentEntry["paymentMode"] =
+        input.paymentMode === "Bank / Online" ? "Bank / Online" : "Cash";
+      const nextNotes = input.notes?.trim() || undefined;
+
+      let balanceBefore: number | undefined;
+      let balanceAfter: number | undefined;
+      if (nextSup) {
+        balanceBefore = roundMoney(nextSup.runningBalance);
+        balanceAfter = roundMoney(balanceBefore - nextAmount);
+        nextSup.runningBalance = balanceAfter;
+        nextSup.updatedAt = nowIso;
+      }
+
+      const updated: SupplierPaymentEntry = {
+        ...existing,
+        supplierId: nextSup?.id,
+        balanceBefore,
+        balanceAfter,
+        partyName: nextPartyName,
+        amount: nextAmount,
+        paymentDate: nextDate,
+        paymentMode: nextMode,
+        notes: nextNotes,
+      };
+      db.supplierPayments[idx] = updated;
+
+      const spayRef = `SPAY-${existing.id.slice(-5).toUpperCase()}`;
+      const spayLedger = db.ledger.find(
+        (l) => l.tenantId === input.tenantId && l.reference === spayRef,
+      );
+      if (spayLedger) {
+        spayLedger.partyName = nextPartyName;
+        spayLedger.billDate = nextDate;
+        spayLedger.notes = nextSup
+          ? `Outgoing supplier payment (${nextMode}) of ${nextAmount} to ${nextPartyName} (Before: ${balanceBefore} → Remaining: ${balanceAfter})${nextNotes ? ` · ${nextNotes}` : ""}`
+          : `Outgoing supplier payment (${nextMode}) of ${nextAmount} to ${nextPartyName}${nextNotes ? ` · ${nextNotes}` : ""}`;
+      }
+
+      const auditLog = this.pushAuditLogMemory(db, {
+        tenantId: input.tenantId,
+        userId: input.userId,
+        action: "EDIT",
+        targetType: "supplier_payment",
+        targetId: existing.id,
+        targetReference: spayRef,
+        summary: `Edited supplier payment to ${nextPartyName}: ${existing.amount} → ${nextAmount} (${nextMode})`,
+        oldValues,
+        newValues: {
+          supplierId: updated.supplierId ?? null,
+          partyName: updated.partyName,
+          amount: updated.amount,
+          paymentDate: updated.paymentDate,
+          paymentMode: updated.paymentMode,
+          notes: updated.notes || "",
+        },
+      });
+
+      this.persist();
+      return { payment: { ...updated }, auditLog };
+    });
+  }
+
+  async deleteSupplierPayment(
+    tenantId: string,
+    paymentId: string,
+    actorUserId?: string,
+  ): Promise<void> {
     return this.withLock(() => {
       const db = this.loadIfNeeded();
       if (!db.supplierPayments) db.supplierPayments = [];
@@ -1647,7 +1875,477 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         }
       }
 
+      this.pushAuditLogMemory(db, {
+        tenantId,
+        userId: actorUserId,
+        action: "DELETE",
+        targetType: "supplier_payment",
+        targetId: paymentId,
+        targetReference: `SPAY-${paymentId.slice(-5).toUpperCase()}`,
+        summary: `Deleted supplier payment of ${existing.amount} to ${existing.partyName}`,
+        oldValues: {
+          partyName: existing.partyName,
+          amount: existing.amount,
+          paymentDate: existing.paymentDate,
+          paymentMode: existing.paymentMode,
+          supplierId: existing.supplierId ?? null,
+        },
+        newValues: {},
+      });
+
       this.persist();
+    });
+  }
+
+  async editLedgerEntry(
+    input: EditLedgerEntryInput,
+  ): Promise<{ ledgerEntry: LedgerEntry; auditLog: AuditLogEntry }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      const idx = db.ledger.findIndex(
+        (l) => l.tenantId === input.tenantId && l.id === input.entryId,
+      );
+      if (idx === -1) {
+        throw new Error("Ledger entry not found in this workspace.");
+      }
+      const entry = db.ledger[idx];
+
+      const oldValues: Record<string, unknown> = {
+        type: entry.type,
+        itemId: entry.itemId ?? null,
+        itemSku: entry.itemSku ?? null,
+        itemName: entry.itemName ?? null,
+        quantity: entry.quantity ?? null,
+        unitCostPrice: entry.unitCostPrice ?? null,
+        unitSalePrice: entry.unitSalePrice ?? null,
+        inventoryCostDelta: entry.inventoryCostDelta,
+        receivableDelta: entry.receivableDelta,
+        partyName: entry.partyName ?? "",
+        reference: entry.reference,
+        notes: entry.notes,
+        date: (entry.billDate || entry.createdAt).slice(0, 10),
+      };
+
+      const originalRef = entry.reference;
+      const originalCreatedAt = entry.createdAt;
+      const nowIso = new Date().toISOString();
+      const updated: LedgerEntry = { ...entry };
+
+      if (entry.type === "SALE_DISPATCH") {
+        const oldQty = entry.quantity ?? 1;
+        const nextQty =
+          input.quantity !== undefined
+            ? Math.max(1, Math.round(input.quantity))
+            : oldQty;
+        const oldSalePrice = entry.unitSalePrice ?? 0;
+        const nextSalePrice =
+          input.unitSalePrice !== undefined
+            ? roundMoney(input.unitSalePrice)
+            : oldSalePrice;
+        const nextItemId = input.itemId || entry.itemId;
+        if (!nextItemId) {
+          throw new Error("Sale entry must reference an inventory SKU.");
+        }
+
+        const nextItem = db.items.find(
+          (i) => i.tenantId === input.tenantId && i.id === nextItemId && !i.isDeleted,
+        );
+        if (!nextItem) {
+          throw new Error("Selected inventory SKU was not found in this workspace.");
+        }
+
+        let unitCost = entry.unitCostPrice ?? nextItem.unitCostPrice;
+        if (nextItem.id === entry.itemId) {
+          const stockDelta = oldQty - nextQty;
+          if (nextItem.qtyOnHand + stockDelta < 0) {
+            throw new Error(
+              `Insufficient stock for ${nextItem.sku} (${nextItem.name}): only ${nextItem.qtyOnHand} left in inventory.`,
+            );
+          }
+          if (stockDelta !== 0) {
+            nextItem.qtyOnHand += stockDelta;
+            nextItem.updatedAt = nowIso;
+          }
+        } else {
+          if (nextItem.qtyOnHand < nextQty) {
+            throw new Error(
+              `Insufficient stock for ${nextItem.sku} (${nextItem.name}): requested ${nextQty}, available ${nextItem.qtyOnHand}.`,
+            );
+          }
+          nextItem.qtyOnHand -= nextQty;
+          nextItem.updatedAt = nowIso;
+
+          if (entry.itemId && oldQty > 0) {
+            const oldItem = db.items.find(
+              (i) => i.tenantId === input.tenantId && i.id === entry.itemId,
+            );
+            if (oldItem) {
+              oldItem.qtyOnHand += oldQty;
+              oldItem.updatedAt = nowIso;
+            }
+          }
+          unitCost = nextItem.unitCostPrice;
+        }
+
+        updated.itemId = nextItem.id;
+        updated.itemSku = nextItem.sku;
+        updated.itemName = nextItem.name;
+        updated.itemBrand = nextItem.brand;
+        updated.quantity = nextQty;
+        updated.unitCostPrice = unitCost;
+        updated.unitSalePrice = nextSalePrice;
+        updated.inventoryCostDelta = -roundMoney(nextQty * unitCost);
+        updated.receivableDelta = roundMoney(nextQty * nextSalePrice);
+      } else if (
+        (entry.type === "STOCK_IN" || entry.type === "OPENING_STOCK") &&
+        entry.itemId
+      ) {
+        const oldQty = entry.quantity ?? 0;
+        const nextQty =
+          input.quantity !== undefined
+            ? Math.max(1, Math.round(input.quantity))
+            : oldQty;
+        const unitCost =
+          input.unitCostPrice !== undefined
+            ? roundMoney(input.unitCostPrice)
+            : entry.unitCostPrice ?? 0;
+
+        if (nextQty !== oldQty) {
+          const item = db.items.find(
+            (i) => i.tenantId === input.tenantId && i.id === entry.itemId && !i.isDeleted,
+          );
+          if (!item) {
+            throw new Error("Linked inventory SKU was deleted; cannot change quantity.");
+          }
+          const qtyDelta = nextQty - oldQty;
+          if (item.qtyOnHand + qtyDelta < 0) {
+            throw new Error(
+              `Cannot reduce stock-in quantity below zero remaining stock (${item.qtyOnHand} pcs currently left).`,
+            );
+          }
+          item.qtyOnHand += qtyDelta;
+          item.updatedAt = nowIso;
+        }
+
+        updated.quantity = nextQty;
+        updated.unitCostPrice = unitCost;
+        updated.inventoryCostDelta = roundMoney(nextQty * unitCost);
+      } else if (entry.type === "WEEKLY_SETTLEMENT") {
+        const nextSettled =
+          input.settledAmount !== undefined
+            ? roundMoney(input.settledAmount)
+            : roundMoney(Math.abs(entry.receivableDelta));
+        if (!Number.isFinite(nextSettled) || nextSettled <= 0) {
+          throw new Error("Settlement amount must be greater than zero.");
+        }
+        updated.receivableDelta = -nextSettled;
+      }
+
+      if (input.partyName !== undefined) {
+        updated.partyName = input.partyName.trim() || undefined;
+      }
+      if (input.reference !== undefined && input.reference.trim()) {
+        updated.reference = input.reference.trim();
+      }
+      if (input.notes !== undefined) {
+        updated.notes = input.notes.trim() || entry.notes;
+      }
+      if (input.date && /^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        updated.billDate = input.date;
+        updated.createdAt = `${input.date}${entry.createdAt.slice(10) || "T12:00:00.000Z"}`;
+      }
+
+      db.ledger[idx] = updated;
+
+      if (entry.type === "WEEKLY_SETTLEMENT") {
+        const linkedStl =
+          db.settlements.find(
+            (s) =>
+              s.tenantId === input.tenantId &&
+              s.reference === originalRef &&
+              s.createdAt === originalCreatedAt,
+          ) ??
+          db.settlements.find(
+            (s) => s.tenantId === input.tenantId && s.reference === originalRef,
+          );
+        if (linkedStl) {
+          linkedStl.settledAmount = roundMoney(Math.abs(updated.receivableDelta));
+          linkedStl.recipientName = updated.partyName;
+          linkedStl.reference = updated.reference;
+          linkedStl.notes = updated.notes;
+          linkedStl.createdAt = updated.createdAt;
+        }
+      }
+
+      this.recalculateTenantSnapshotsMemory(db, input.tenantId);
+      const finalEntry = db.ledger.find((l) => l.id === input.entryId) ?? updated;
+
+      const auditLog = this.pushAuditLogMemory(db, {
+        tenantId: input.tenantId,
+        userId: input.userId,
+        action: "EDIT",
+        targetType: entry.type === "SALE_DISPATCH" ? "sale_dispatch" : "ledger_entry",
+        targetId: input.entryId,
+        targetReference: finalEntry.reference,
+        summary: `Edited ${finalEntry.type} (${finalEntry.reference})`,
+        oldValues,
+        newValues: {
+          type: finalEntry.type,
+          itemId: finalEntry.itemId ?? null,
+          itemSku: finalEntry.itemSku ?? null,
+          itemName: finalEntry.itemName ?? null,
+          quantity: finalEntry.quantity ?? null,
+          unitCostPrice: finalEntry.unitCostPrice ?? null,
+          unitSalePrice: finalEntry.unitSalePrice ?? null,
+          inventoryCostDelta: finalEntry.inventoryCostDelta,
+          receivableDelta: finalEntry.receivableDelta,
+          partyName: finalEntry.partyName ?? "",
+          reference: finalEntry.reference,
+          notes: finalEntry.notes,
+          date: (finalEntry.billDate || finalEntry.createdAt).slice(0, 10),
+        },
+      });
+
+      this.persist();
+      return { ledgerEntry: { ...finalEntry }, auditLog };
+    });
+  }
+
+  async deleteLedgerEntry(input: {
+    tenantId: string;
+    userId: string;
+    entryId: string;
+  }): Promise<{ auditLog: AuditLogEntry }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      const idx = db.ledger.findIndex(
+        (l) => l.tenantId === input.tenantId && l.id === input.entryId,
+      );
+      if (idx === -1) {
+        throw new Error("Ledger entry not found in this workspace.");
+      }
+      const entry = db.ledger[idx];
+      const nowIso = new Date().toISOString();
+
+      if (entry.type === "SALE_DISPATCH" && entry.itemId && (entry.quantity ?? 0) > 0) {
+        const item = db.items.find(
+          (i) => i.tenantId === input.tenantId && i.id === entry.itemId,
+        );
+        if (item) {
+          item.qtyOnHand += entry.quantity ?? 0;
+          item.updatedAt = nowIso;
+        }
+      } else if (
+        (entry.type === "STOCK_IN" || entry.type === "OPENING_STOCK") &&
+        entry.itemId &&
+        (entry.quantity ?? 0) > 0
+      ) {
+        const qty = entry.quantity ?? 0;
+        const item = db.items.find(
+          (i) => i.tenantId === input.tenantId && i.id === entry.itemId && !i.isDeleted,
+        );
+        if (item) {
+          if (item.qtyOnHand < qty) {
+            throw new Error(
+              `Cannot delete stock-in record for ${item.sku}: ${qty - item.qtyOnHand} unit(s) already sold.`,
+            );
+          }
+          item.qtyOnHand -= qty;
+          item.updatedAt = nowIso;
+        }
+      } else if (entry.type === "WEEKLY_SETTLEMENT") {
+        const stlIdx = db.settlements.findIndex(
+          (s) =>
+            s.tenantId === input.tenantId &&
+            s.reference === entry.reference &&
+            s.createdAt === entry.createdAt,
+        );
+        if (stlIdx !== -1) {
+          db.settlements.splice(stlIdx, 1);
+        }
+      }
+
+      db.ledger.splice(idx, 1);
+      this.recalculateTenantSnapshotsMemory(db, input.tenantId);
+
+      const auditLog = this.pushAuditLogMemory(db, {
+        tenantId: input.tenantId,
+        userId: input.userId,
+        action: "DELETE",
+        targetType: entry.type === "SALE_DISPATCH" ? "sale_dispatch" : "ledger_entry",
+        targetId: input.entryId,
+        targetReference: entry.reference,
+        summary: `Deleted ${entry.type} (${entry.reference})`,
+        oldValues: {
+          type: entry.type,
+          itemSku: entry.itemSku ?? null,
+          itemName: entry.itemName ?? null,
+          quantity: entry.quantity ?? null,
+          unitSalePrice: entry.unitSalePrice ?? null,
+          inventoryCostDelta: entry.inventoryCostDelta,
+          receivableDelta: entry.receivableDelta,
+          partyName: entry.partyName ?? "",
+        },
+        newValues: {},
+      });
+
+      this.persist();
+      return { auditLog };
+    });
+  }
+
+  async editWeeklySettlement(
+    input: EditWeeklySettlementInput,
+  ): Promise<{ settlement: WeeklySettlement; auditLog: AuditLogEntry }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      const stl = db.settlements.find(
+        (s) => s.tenantId === input.tenantId && s.id === input.settlementId,
+      );
+      if (!stl) {
+        throw new Error("Weekly settlement not found in this workspace.");
+      }
+
+      const nextAmount = roundMoney(input.settledAmount);
+      if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+        throw new Error("Settlement amount must be greater than zero.");
+      }
+
+      const oldValues: Record<string, unknown> = {
+        settledAmount: stl.settledAmount,
+        recipientName: stl.recipientName ?? "",
+        settlementMethod: stl.settlementMethod,
+        weekLabel: stl.weekLabel,
+        reference: stl.reference,
+        notes: stl.notes,
+        date: stl.createdAt.slice(0, 10),
+      };
+
+      const originalRef = stl.reference;
+      const originalCreatedAt = stl.createdAt;
+
+      const linkedLedger =
+        db.ledger.find(
+          (l) =>
+            l.tenantId === input.tenantId &&
+            l.type === "WEEKLY_SETTLEMENT" &&
+            l.reference === originalRef &&
+            l.createdAt === originalCreatedAt,
+        ) ??
+        db.ledger.find(
+          (l) =>
+            l.tenantId === input.tenantId &&
+            l.type === "WEEKLY_SETTLEMENT" &&
+            l.reference === originalRef,
+        );
+
+      stl.settledAmount = nextAmount;
+      if (input.recipientName !== undefined) {
+        stl.recipientName = input.recipientName.trim() || undefined;
+      }
+      if (input.settlementMethod !== undefined) {
+        stl.settlementMethod = input.settlementMethod;
+      }
+      if (input.weekLabel !== undefined && input.weekLabel.trim()) {
+        stl.weekLabel = input.weekLabel.trim();
+      }
+      if (input.reference !== undefined && input.reference.trim()) {
+        stl.reference = input.reference.trim();
+      }
+      if (input.notes !== undefined) {
+        stl.notes = input.notes.trim() || stl.notes;
+      }
+      if (input.date && /^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        stl.createdAt = `${input.date}${originalCreatedAt.slice(10) || "T12:00:00.000Z"}`;
+      }
+
+      if (linkedLedger) {
+        linkedLedger.partyName = stl.recipientName;
+        linkedLedger.receivableDelta = -nextAmount;
+        linkedLedger.reference = stl.reference;
+        linkedLedger.notes = `${stl.notes} (${stl.settlementMethod.replace("_", " ")})`;
+        linkedLedger.createdAt = stl.createdAt;
+      }
+
+      this.recalculateTenantSnapshotsMemory(db, input.tenantId);
+      const finalStl =
+        db.settlements.find(
+          (s) => s.tenantId === input.tenantId && s.id === input.settlementId,
+        ) ?? stl;
+
+      const auditLog = this.pushAuditLogMemory(db, {
+        tenantId: input.tenantId,
+        userId: input.userId,
+        action: "EDIT",
+        targetType: "settlement",
+        targetId: input.settlementId,
+        targetReference: finalStl.reference,
+        summary: `Edited weekly settlement (${finalStl.reference}): ${oldValues.settledAmount} → ${finalStl.settledAmount}`,
+        oldValues,
+        newValues: {
+          settledAmount: finalStl.settledAmount,
+          recipientName: finalStl.recipientName ?? "",
+          settlementMethod: finalStl.settlementMethod,
+          weekLabel: finalStl.weekLabel,
+          reference: finalStl.reference,
+          notes: finalStl.notes,
+          date: finalStl.createdAt.slice(0, 10),
+        },
+      });
+
+      this.persist();
+      return { settlement: { ...finalStl }, auditLog };
+    });
+  }
+
+  async deleteWeeklySettlement(input: {
+    tenantId: string;
+    userId: string;
+    settlementId: string;
+  }): Promise<{ auditLog: AuditLogEntry }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      const idx = db.settlements.findIndex(
+        (s) => s.tenantId === input.tenantId && s.id === input.settlementId,
+      );
+      if (idx === -1) {
+        throw new Error("Weekly settlement not found in this workspace.");
+      }
+      const existing = db.settlements[idx];
+      db.settlements.splice(idx, 1);
+
+      const ledgerIdx = db.ledger.findIndex(
+        (l) =>
+          l.tenantId === input.tenantId &&
+          l.type === "WEEKLY_SETTLEMENT" &&
+          l.reference === existing.reference &&
+          l.createdAt === existing.createdAt,
+      );
+      if (ledgerIdx !== -1) {
+        db.ledger.splice(ledgerIdx, 1);
+      }
+
+      this.recalculateTenantSnapshotsMemory(db, input.tenantId);
+
+      const auditLog = this.pushAuditLogMemory(db, {
+        tenantId: input.tenantId,
+        userId: input.userId,
+        action: "DELETE",
+        targetType: "settlement",
+        targetId: input.settlementId,
+        targetReference: existing.reference,
+        summary: `Deleted weekly settlement (${existing.reference}) of ${existing.settledAmount}`,
+        oldValues: {
+          settledAmount: existing.settledAmount,
+          recipientName: existing.recipientName ?? "",
+          settlementMethod: existing.settlementMethod,
+          reference: existing.reference,
+        },
+        newValues: {},
+      });
+
+      this.persist();
+      return { auditLog };
     });
   }
 

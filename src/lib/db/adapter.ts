@@ -1,4 +1,5 @@
 import type {
+  AuditLogEntry,
   BusinessType,
   Category,
   ExpenseCategory,
@@ -175,6 +176,46 @@ export interface ArchiveWeeklyCycleInput {
   customLabel?: string;
 }
 
+export interface EditLedgerEntryInput {
+  tenantId: string;
+  userId: string;
+  entryId: string;
+  itemId?: string;
+  quantity?: number;
+  unitSalePrice?: number;
+  unitCostPrice?: number;
+  settledAmount?: number;
+  partyName?: string;
+  date?: string;
+  reference?: string;
+  notes?: string;
+}
+
+export interface EditWeeklySettlementInput {
+  tenantId: string;
+  userId: string;
+  settlementId: string;
+  settledAmount: number;
+  weekLabel?: string;
+  recipientName?: string;
+  settlementMethod?: WeeklySettlement["settlementMethod"];
+  date?: string;
+  reference?: string;
+  notes?: string;
+}
+
+export interface EditSupplierPaymentInput {
+  tenantId: string;
+  userId: string;
+  paymentId: string;
+  supplierId?: string;
+  partyName: string;
+  amount: number;
+  paymentDate?: string;
+  paymentMode: SupplierPaymentMode;
+  notes?: string;
+}
+
 export interface DatabaseAdapter {
   readonly mode: StorageMode;
 
@@ -254,10 +295,37 @@ export interface DatabaseAdapter {
   listWeeklyCycles(tenantId: string): Promise<WeeklyCycle[]>;
   listSupplierPayments(tenantId: string): Promise<SupplierPaymentEntry[]>;
   createSupplierPayment(input: CreateSupplierPaymentInput): Promise<SupplierPaymentEntry>;
-  deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void>;
+  editSupplierPayment(
+    input: EditSupplierPaymentInput,
+  ): Promise<{ payment: SupplierPaymentEntry; auditLog: AuditLogEntry }>;
+  deleteSupplierPayment(
+    tenantId: string,
+    paymentId: string,
+    actorUserId?: string,
+  ): Promise<void>;
   archiveWeeklyCycle(input: ArchiveWeeklyCycleInput): Promise<{
     archivedCycle: WeeklyCycle;
     nextActiveCycle: WeeklyCycle;
     archivedPaymentsCount: number;
   }>;
+
+  editLedgerEntry(
+    input: EditLedgerEntryInput,
+  ): Promise<{ ledgerEntry: LedgerEntry; auditLog: AuditLogEntry }>;
+  deleteLedgerEntry(input: {
+    tenantId: string;
+    userId: string;
+    entryId: string;
+  }): Promise<{ auditLog: AuditLogEntry }>;
+
+  editWeeklySettlement(
+    input: EditWeeklySettlementInput,
+  ): Promise<{ settlement: WeeklySettlement; auditLog: AuditLogEntry }>;
+  deleteWeeklySettlement(input: {
+    tenantId: string;
+    userId: string;
+    settlementId: string;
+  }): Promise<{ auditLog: AuditLogEntry }>;
+
+  listAuditLogs(tenantId: string, limit?: number): Promise<AuditLogEntry[]>;
 }

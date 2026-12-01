@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowLeft, Lock, ShieldCheck } from "lucide-react";
 import { AuthGuard } from "@/components/AuthGuard";
-import type { TenantOverview } from "@/types/domain";
+import { formatDateTime } from "@/lib/format";
+import type { AuditLogEntry, TenantOverview } from "@/types/domain";
 
 interface AdminAuditPayload {
   tenantId: string;
@@ -20,6 +21,7 @@ interface AdminAuditPayload {
     supplierCount: number;
     ledgerEntriesCount: number;
   };
+  auditLogs?: AuditLogEntry[];
 }
 
 export function AdminConsoleClient({
@@ -153,6 +155,76 @@ export function AdminConsoleClient({
                   </dd>
                 </div>
               </dl>
+            </div>
+          </div>
+
+          <div className="glass-card overflow-hidden rounded-xl">
+            <div className="glass-divider-b px-5 py-3.5">
+              <h2 className="text-sm font-medium text-ink">
+                Owner Correction &amp; Deletion Audit Trail (
+                {(audit?.auditLogs ?? overview.auditLogs ?? []).length})
+              </h2>
+              <p className="text-xs text-ink-muted">
+                Timestamps, operator identity, and old vs. new values for every edited or deleted transaction.
+              </p>
+            </div>
+            <div className="table-scroll-container">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="glass-thead text-xs font-medium text-ink-secondary">
+                    <th className="whitespace-nowrap px-4 py-2.5">Time &amp; Actor</th>
+                    <th className="whitespace-nowrap px-4 py-2.5">Action</th>
+                    <th className="min-w-[180px] px-4 py-2.5">Summary</th>
+                    <th className="min-w-[180px] px-4 py-2.5">Old Values</th>
+                    <th className="min-w-[180px] px-4 py-2.5">New Values</th>
+                  </tr>
+                </thead>
+                <tbody className="glass-tbody">
+                  {(audit?.auditLogs ?? overview.auditLogs ?? []).length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={5}
+                        className="px-4 py-6 text-center text-xs text-ink-muted"
+                      >
+                        No financial edits or deletions recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    (audit?.auditLogs ?? overview.auditLogs ?? []).map((log) => (
+                      <tr key={log.id} className="glass-row-hover align-top">
+                        <td className="whitespace-nowrap px-4 py-2.5">
+                          <div className="tabular-nums font-medium text-ink">
+                            {formatDateTime(log.createdAt)}
+                          </div>
+                          <div className="text-[11px] text-ink-muted">
+                            {log.actorName} ({log.actorEmail})
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2.5">
+                          <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-[10px] font-semibold text-cyan-400">
+                            {log.action} · {log.targetType}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 font-medium text-ink">
+                          {log.summary}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono-code text-[11px] text-ink-secondary">
+                          <pre className="max-w-[240px] whitespace-pre-wrap break-words">
+                            {JSON.stringify(log.oldValues)}
+                          </pre>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono-code text-[11px] text-accent">
+                          <pre className="max-w-[240px] whitespace-pre-wrap break-words">
+                            {Object.keys(log.newValues).length > 0
+                              ? JSON.stringify(log.newValues)
+                              : "— Deleted —"}
+                          </pre>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>

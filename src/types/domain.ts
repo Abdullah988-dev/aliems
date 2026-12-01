@@ -330,6 +330,30 @@ export interface SessionPayload {
   exp: number;
 }
 
+export type AuditActionType = "EDIT" | "DELETE";
+
+export type AuditTargetType =
+  | "sale_dispatch"
+  | "ledger_entry"
+  | "settlement"
+  | "supplier_payment";
+
+export interface AuditLogEntry {
+  id: string;
+  tenantId: string;
+  action: AuditActionType;
+  targetType: AuditTargetType;
+  targetId: string;
+  targetReference?: string;
+  summary: string;
+  actorUserId: string;
+  actorEmail: string;
+  actorName: string;
+  oldValues: Record<string, unknown>;
+  newValues: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface TenantOverview {
   tenant: Tenant;
   user: Omit<User, "passwordHash">;
@@ -354,4 +378,5 @@ export interface TenantOverview {
   expenses: ShopExpense[];
   weeklyCycles: WeeklyCycle[];
   supplierPayments: SupplierPaymentEntry[];
+  auditLogs?: AuditLogEntry[];
 }

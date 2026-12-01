@@ -1,12 +1,27 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { CheckCircle2, FileDown, Landmark, Wallet } from "lucide-react";
+import {
+  CheckCircle2,
+  FileDown,
+  History,
+  Landmark,
+  Lock,
+  Pencil,
+  Trash2,
+  Wallet,
+} from "lucide-react";
 import { CashFlowPdfModal } from "@/components/CashFlowPdfModal";
+import { LiquidGlassModal } from "@/components/LiquidGlassModal";
 import { SupplierPaymentLedger } from "@/components/SupplierPaymentLedger";
+import {
+  TransactionEditModal,
+  type EditTransactionTarget,
+} from "@/components/TransactionEditModal";
 import { getCurrentWeekLabel } from "@/lib/accounting";
 import { formatCurrency, formatDateTime, formatSignedCurrency } from "@/lib/format";
 import type {
+  AuditLogEntry,
   InventoryItem,
   LedgerEntry,
   LedgerEntryType,
@@ -28,6 +43,7 @@ interface LedgerSettlementPanelProps {
   settlements: WeeklySettlement[];
   weeklyCycles?: WeeklyCycle[];
   supplierPayments?: SupplierPaymentEntry[];
+  auditLogs?: AuditLogEntry[];
   onOverviewUpdate: (overview: TenantOverview) => void;
   onOpenSuppliers?: () => void;
 }
@@ -52,6 +68,7 @@ export function LedgerSettlementPanel({
   settlements,
   weeklyCycles = [],
   supplierPayments = [],
+  auditLogs = [],
   onOverviewUpdate,
   onOpenSuppliers,
 }: LedgerSettlementPanelProps) {
@@ -65,6 +82,13 @@ export function LedgerSettlementPanel({
     name: string;
     nonce: number;
   } | null>(null);
+  const [editTarget, setEditTarget] = useState<EditTransactionTarget | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "ledger"; entry: LedgerEntry }
+    | { kind: "settlement"; settlement: WeeklySettlement }
+    | null
+  >(null);
+  const [deleting, setDeleting] = useState(false);
 
   const itemBrandById = useMemo(
     () => new Map(items.map((it) => [it.id, it.brand])),
@@ -156,8 +180,100 @@ export function LedgerSettlementPanel({
     }
   }
 
+  async function handleConfirmDeleteTransaction() {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const url =
+        pendingDelete.kind === "ledger"
+          ? `/api/ledger/${pendingDelete.entry.id}`
+          : `/api/settlements/${pendingDelete.settlement.id}`;
+      const res = await fetch(url, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.overview) {
+        throw new Error(data.error || "Failed to delete transaction record.");
+      }
+      onOverviewUpdate(data.overview as TenantOverview);
+      const refLabel =
+        pendingDelete.kind === "ledger"
+          ? pendingDelete.entry.reference
+          : pendingDelete.settlement.reference;
+      setSuccessMsg(
+        `Deleted record (${refLabel}), reversed inventory/balance impact, and logged deletion in Owner Audit Trail.`,
+      );
+      setPendingDelete(null);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete transaction record.",
+      );
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <div className="space-y-5 sm:space-y-6">
+      <TransactionEditModal
+        target={editTarget}
+        currency={currency}
+        items={items}
+        suppliers={suppliers}
+        onOverviewUpdate={onOverviewUpdate}
+        onSuccess={(message) => setSuccessMsg(message)}
+        onClose={() => setEditTarget(null)}
+      />
+
+      <LiquidGlassModal
+        open={pendingDelete !== null}
+        busy={deleting}
+        tone="danger"
+        title={
+          pendingDelete?.kind === "ledger"
+            ? "Delete Ledger Transaction & Reverse Impact"
+            : "Delete Weekly Settlement"
+        }
+        description="Only owners can delete financial transactions. Deleting this row reverses its stock and balance deltas, recalculates running balances, and logs a permanent entry in the Audit Trail."
+        details={
+          pendingDelete?.kind === "ledger"
+            ? [
+                { label: "Reference", value: pendingDelete.entry.reference },
+                { label: "Type", value: pendingDelete.entry.type },
+                {
+                  label: "Item / Party",
+                  value:
+                    pendingDelete.entry.itemName ||
+                    pendingDelete.entry.partyName ||
+                    "—",
+                },
+              ]
+            : pendingDelete?.kind === "settlement"
+              ? [
+                  { label: "Reference", value: pendingDelete.settlement.reference },
+                  {
+                    label: "Amount",
+                    value: formatCurrency(
+                      pendingDelete.settlement.settledAmount,
+                      currency,
+                    ),
+                  },
+                  {
+                    label: "Recipient",
+                    value:
+                      pendingDelete.settlement.recipientName ||
+                      "Direct / Unspecified",
+                  },
+                ]
+              : []
+        }
+        confirmLabel="Confirm Delete & Recalculate"
+        onConfirm={handleConfirmDeleteTransaction}
+        onCancel={() => {
+          if (!deleting) setPendingDelete(null);
+        }}
+      />
+
       <SupplierPaymentLedger
         shopName={shopName}
         currency={currency}
@@ -364,13 +480,18 @@ export function LedgerSettlementPanel({
                   <th className="whitespace-nowrap px-4 py-2.5 text-right">
                     After
                   </th>
+                  {userRole === "owner" && (
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right">
+                      Action
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody className="glass-tbody">
                 {settlements.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={5}
+                      colSpan={userRole === "owner" ? 6 : 5}
                       className="px-4 py-8 text-center text-xs text-ink-muted"
                     >
                       No weekly settlements posted yet.
@@ -404,6 +525,34 @@ export function LedgerSettlementPanel({
                       <td className="tabular-nums whitespace-nowrap px-4 py-2.5 text-right font-medium text-ink">
                         {formatCurrency(s.receivableAfter, currency)}
                       </td>
+                      {userRole === "owner" && (
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Edit settlement ${s.reference}`}
+                              title="Edit settlement"
+                              onClick={() =>
+                                setEditTarget({ kind: "settlement", settlement: s })
+                              }
+                              className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-accent hover:text-ink"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete settlement ${s.reference}`}
+                              title="Delete settlement"
+                              onClick={() =>
+                                setPendingDelete({ kind: "settlement", settlement: s })
+                              }
+                              className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))
                 )}
@@ -417,9 +566,17 @@ export function LedgerSettlementPanel({
       <div className="glass-card min-w-0 overflow-hidden rounded-xl">
         <div className="glass-divider-b flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
           <div className="min-w-0">
-            <h2 className="text-sm font-medium text-ink">
-              Running stock &amp; receivable ledger ({filteredLedger.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-medium text-ink">
+                Running stock &amp; receivable ledger ({filteredLedger.length})
+              </h2>
+              {userRole !== "owner" && (
+                <span className="glass-subpanel inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium text-ink-muted">
+                  <Lock className="h-3 w-3" />
+                  Owner-only editing
+                </span>
+              )}
+            </div>
             <p className="text-xs text-ink-muted">
               Audit log separating inventory cost deductions from receivable postings.
             </p>
@@ -473,13 +630,18 @@ export function LedgerSettlementPanel({
                 <th className="whitespace-nowrap px-4 py-3 text-right">
                   Receivable balance
                 </th>
+                {userRole === "owner" && (
+                  <th className="whitespace-nowrap px-3 py-3 text-right">
+                    Action
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="glass-tbody">
               {filteredLedger.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={7}
+                    colSpan={userRole === "owner" ? 8 : 7}
                     className="px-4 py-8 text-center text-xs text-ink-muted"
                   >
                     No ledger entries recorded for this filter.
@@ -562,6 +724,34 @@ export function LedgerSettlementPanel({
                       <td className="tabular-nums whitespace-nowrap px-4 py-2.5 text-right font-semibold text-ink">
                         {formatCurrency(entry.receivableBalanceAfter, currency)}
                       </td>
+                      {userRole === "owner" && (
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Edit ledger entry ${entry.reference}`}
+                              title="Edit entry & recalculate balances"
+                              onClick={() =>
+                                setEditTarget({ kind: "ledger", entry })
+                              }
+                              className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-accent hover:text-ink"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete ledger entry ${entry.reference}`}
+                              title="Delete entry & reverse impact"
+                              onClick={() =>
+                                setPendingDelete({ kind: "ledger", entry })
+                              }
+                              className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -661,6 +851,94 @@ export function LedgerSettlementPanel({
                     </td>
                   </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Owner-Only Correction & Deletion Audit Trail */}
+      {userRole === "owner" && (
+        <div className="glass-card min-w-0 overflow-hidden rounded-xl">
+          <div className="glass-divider-b flex flex-wrap items-center justify-between gap-2 px-4 py-3.5 sm:px-5">
+            <div className="flex items-center gap-2">
+              <History className="h-4 w-4 shrink-0 text-accent" />
+              <div>
+                <h2 className="text-sm font-medium text-ink">
+                  Financial Correction Audit Trail ({auditLogs.length})
+                </h2>
+                <p className="text-[11px] text-ink-muted">
+                  Permanent owner log recording timestamps, actor, and old vs. new values for every edited or deleted posting.
+                </p>
+              </div>
+            </div>
+          </div>
+          <div className="table-scroll-container">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="glass-thead text-xs font-medium text-ink-secondary">
+                  <th className="whitespace-nowrap px-4 py-2.5">Timestamp &amp; Actor</th>
+                  <th className="whitespace-nowrap px-4 py-2.5">Action</th>
+                  <th className="min-w-[180px] px-4 py-2.5">Summary &amp; Ref</th>
+                  <th className="min-w-[200px] px-4 py-2.5">Old Values</th>
+                  <th className="min-w-[200px] px-4 py-2.5">New Values</th>
+                </tr>
+              </thead>
+              <tbody className="glass-tbody">
+                {auditLogs.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className="px-4 py-6 text-center text-xs text-ink-muted"
+                    >
+                      No corrections or deletions logged yet. Every edit or deletion made by an owner appears here.
+                    </td>
+                  </tr>
+                ) : (
+                  auditLogs.map((log) => (
+                    <tr key={log.id} className="glass-row-hover align-top">
+                      <td className="whitespace-nowrap px-4 py-2.5">
+                        <div className="tabular-nums font-medium text-ink">
+                          {formatDateTime(log.createdAt)}
+                        </div>
+                        <div className="text-[11px] text-ink-muted">
+                          {log.actorName} ({log.actorEmail})
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                            log.action === "DELETE"
+                              ? "alert-danger"
+                              : "bg-cyan-500/15 text-cyan-400 ring-1 ring-cyan-400/30"
+                          }`}
+                        >
+                          {log.action} · {log.targetType.replace("_", " ")}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-ink">{log.summary}</div>
+                        {log.targetReference ? (
+                          <div className="font-mono-code text-[11px] text-ink-muted">
+                            Ref: {log.targetReference}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono-code text-[11px] text-ink-secondary">
+                        <pre className="max-w-[260px] whitespace-pre-wrap break-words">
+                          {JSON.stringify(log.oldValues)}
+                        </pre>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono-code text-[11px] text-accent">
+                        <pre className="max-w-[260px] whitespace-pre-wrap break-words">
+                          {Object.keys(log.newValues).length > 0
+                            ? JSON.stringify(log.newValues)
+                            : "— Deleted —"}
+                        </pre>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

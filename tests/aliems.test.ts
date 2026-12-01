@@ -43,9 +43,12 @@ import {
   createItemSchema,
   createSupplierPaymentSchema,
   deleteCategorySchema,
+  editLedgerEntrySchema,
+  editSettlementSchema,
   loginSchema,
   quickCommandSchema,
   saleDispatchSchema,
+  updateSupplierPaymentSchema,
 } from "@/lib/validation";
 
 describe("AliEMS Multi-Tenant Isolation, Onboarding, CRUD & Accounting", () => {
@@ -1917,5 +1920,261 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
     expect(ovA!.suppliers.find((s) => s.id === supA.supplier.id)?.runningBalance).toBe(
       115000,
     );
+  });
+
+  it("supports owner-only editing/deletion of sales, settlements & supplier payments with stock/balance recalculation and audit trail", async () => {
+    // 1. Unauthenticated PATCH/DELETE blocked by middleware with 401
+    for (const [ep, method] of [
+      ["/api/ledger/led_123456", "PATCH"],
+      ["/api/ledger/led_123456", "DELETE"],
+      ["/api/settlements/set_123456", "PATCH"],
+      ["/api/supplier-payments/spay_123456", "PATCH"],
+    ] as const) {
+      const res = await middleware(
+        new NextRequest(`http://localhost:3000${ep}`, { method }),
+      );
+      expect(res.status).toBe(401);
+    }
+
+    // 2. Non-owner RBAC restriction
+    expect(
+      requireRole(
+        {
+          userId: "u_op",
+          tenantId: "t_1",
+          role: "operator",
+          email: "op@aliems.test",
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        },
+        ["owner"],
+      )?.status,
+    ).toBe(403);
+
+    // 3. Schema strict validation
+    expect(
+      editLedgerEntrySchema.safeParse({
+        quantity: 2,
+        unitSalePrice: 11000,
+        partyName: "<a>Zain</a>",
+      }).success,
+    ).toBe(true);
+    expect(
+      editLedgerEntrySchema.safeParse({ quantity: 0 }).success,
+    ).toBe(false);
+    expect(
+      editSettlementSchema.safeParse({ settledAmount: -50 }).success,
+    ).toBe(false);
+    expect(
+      updateSupplierPaymentSchema.safeParse({
+        partyName: "Haier",
+        amount: 5000,
+        paymentMode: "Cash",
+      }).success,
+    ).toBe(true);
+
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    const shopA = await db.registerTenant({
+      businessName: "Correction Traders",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Owner Tariq",
+      email: `edit_a_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+    const shopB = await db.registerTenant({
+      businessName: "Isolated Rival",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Rival",
+      email: `edit_b_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+
+    let ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    const catId = ovA!.categories[0].id;
+
+    const sku1 = await db.createInventoryItem({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      categoryId: catId,
+      sku: "CRT-FAN-1",
+      name: "Ceiling Fan",
+      brand: "PakFan",
+      unitCostPrice: 7000,
+      targetSalePrice: 10000,
+      qtyOnHand: 10,
+      reorderLevel: 2,
+    });
+    const sku2 = await db.createInventoryItem({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      categoryId: catId,
+      sku: "CRT-WSH-2",
+      name: "Dryer Spinner",
+      brand: "SuperAsia",
+      unitCostPrice: 15000,
+      qtyOnHand: 5,
+      reorderLevel: 1,
+    });
+
+    // Sell 4 units of sku1 @ 10,000 => sku1 qty=6, Inv=70,000+75,000 - 28,000 = 117,000, Rec=40,000
+    const saleRes = await db.recordSaleDispatch({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      itemId: sku1.item.id,
+      quantity: 4,
+      unitSalePrice: 10000,
+      customerName: "Original Customer",
+      reference: "SALE-001",
+    });
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.items.find((i) => i.id === sku1.item.id)?.qtyOnHand).toBe(6);
+    expect(ovA!.metrics.inventoryAssetValue).toBe(117000);
+    expect(ovA!.metrics.runningReceivableBalance).toBe(40000);
+
+    // Edit Sale Dispatch: fix qty 4 -> 2 and unitSalePrice 10,000 -> 11,000
+    // Expect +2 restored to sku1 (qty = 8), Inv = 131,000, Rec = 22,000
+    const editedSale = await db.editLedgerEntry({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      entryId: saleRes.ledgerEntry.id,
+      itemId: sku1.item.id,
+      quantity: 2,
+      unitSalePrice: 11000,
+      partyName: "Corrected Customer",
+      notes: "Corrected qty & rate",
+    });
+    expect(editedSale.ledgerEntry.quantity).toBe(2);
+    expect(editedSale.ledgerEntry.receivableDelta).toBe(22000);
+    expect(editedSale.auditLog.action).toBe("EDIT");
+    expect(editedSale.auditLog.oldValues.quantity).toBe(4);
+    expect(editedSale.auditLog.newValues.quantity).toBe(2);
+
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.items.find((i) => i.id === sku1.item.id)?.qtyOnHand).toBe(8);
+    expect(ovA!.metrics.inventoryAssetValue).toBe(131000);
+    expect(ovA!.metrics.runningReceivableBalance).toBe(22000);
+
+    // Reject over-stock edit safely
+    await expect(
+      db.editLedgerEntry({
+        tenantId: shopA.tenant.id,
+        userId: shopA.user.id,
+        entryId: saleRes.ledgerEntry.id,
+        itemId: sku1.item.id,
+        quantity: 25,
+        unitSalePrice: 11000,
+      }),
+    ).rejects.toThrow(/insufficient stock/i);
+
+    // Swap SKU on the same sale entry: sku1 (restores +2 => qty=10) -> 1 unit of sku2 @ 20,000 (sku2 => qty=4)
+    await db.editLedgerEntry({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      entryId: saleRes.ledgerEntry.id,
+      itemId: sku2.item.id,
+      quantity: 1,
+      unitSalePrice: 20000,
+    });
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.items.find((i) => i.id === sku1.item.id)?.qtyOnHand).toBe(10);
+    expect(ovA!.items.find((i) => i.id === sku2.item.id)?.qtyOnHand).toBe(4);
+    expect(ovA!.metrics.runningReceivableBalance).toBe(20000);
+
+    // Record Settlement of 10,000 => Rec = 10,000, then edit Settlement -> 6,000 => Rec = 14,000
+    const stl = await db.recordWeeklySettlement({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      settledAmount: 10000,
+      recipientName: "Cashier 1",
+      settlementMethod: "bank_transfer",
+      reference: "STL-EDIT-1",
+    });
+    const editedStl = await db.editWeeklySettlement({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      settlementId: stl.settlement.id,
+      settledAmount: 6000,
+      recipientName: "Corrected Cashier",
+      settlementMethod: "cash_handover",
+      notes: "Rectified settlement typo",
+    });
+    expect(editedStl.settlement.settledAmount).toBe(6000);
+    expect(editedStl.settlement.receivableAfter).toBe(14000);
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.metrics.runningReceivableBalance).toBe(14000);
+
+    // Supplier Payment Edit: 80,000 -> pay 30,000 (rem 50,000) -> edit payment to 15,000 => rem 65,000
+    const sup = await db.upsertSupplierBalance({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      supplierName: "Haier Hub",
+      oldBalance: 30000,
+      currentBillAmount: 50000,
+    });
+    const supPay = await db.createSupplierPayment({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      supplierId: sup.supplier.id,
+      partyName: "Haier Hub",
+      amount: 30000,
+      paymentDate: "2026-12-01",
+      paymentMode: "Cash",
+    });
+    const editedPay = await db.editSupplierPayment({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      paymentId: supPay.id,
+      supplierId: sup.supplier.id,
+      partyName: "Haier Hub",
+      amount: 15000,
+      paymentDate: "2026-12-01",
+      paymentMode: "Bank / Online",
+      notes: "Corrected transfer amount",
+    });
+    expect(editedPay.payment.balanceBefore).toBe(80000);
+    expect(editedPay.payment.balanceAfter).toBe(65000);
+
+    // Cross-tenant isolation on edits/deletes & audit logs
+    await expect(
+      db.editLedgerEntry({
+        tenantId: shopB.tenant.id,
+        userId: shopB.user.id,
+        entryId: saleRes.ledgerEntry.id,
+        quantity: 1,
+        unitSalePrice: 500,
+      }),
+    ).rejects.toThrow(/not found/i);
+    await expect(
+      db.editWeeklySettlement({
+        tenantId: shopB.tenant.id,
+        userId: shopB.user.id,
+        settlementId: stl.settlement.id,
+        settledAmount: 1000,
+      }),
+    ).rejects.toThrow(/not found/i);
+    await expect(
+      db.editSupplierPayment({
+        tenantId: shopB.tenant.id,
+        userId: shopB.user.id,
+        paymentId: supPay.id,
+        partyName: "Steal",
+        amount: 100,
+        paymentMode: "Cash",
+      }),
+    ).rejects.toThrow(/not found/i);
+    expect(await db.listAuditLogs(shopB.tenant.id)).toHaveLength(0);
+
+    // Owner Audit Trail contains all edit logs with timestamps & old/new snapshots
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.suppliers.find((s) => s.id === sup.supplier.id)?.runningBalance).toBe(
+      65000,
+    );
+    expect(ovA!.auditLogs!.length).toBeGreaterThanOrEqual(4);
+    expect(ovA!.auditLogs!.every((a) => a.actorEmail === shopA.user.email)).toBe(true);
   });
 });

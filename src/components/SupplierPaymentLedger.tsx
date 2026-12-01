@@ -10,6 +10,7 @@ import {
   FileDown,
   History,
   Loader2,
+  Pencil,
   Plus,
   Search,
   ShieldCheck,
@@ -17,6 +18,10 @@ import {
   X,
 } from "lucide-react";
 import { LiquidGlassModal } from "@/components/LiquidGlassModal";
+import {
+  TransactionEditModal,
+  type EditTransactionTarget,
+} from "@/components/TransactionEditModal";
 import { formatCurrency } from "@/lib/format";
 import { generateSupplierPaymentPdf } from "@/lib/pdf/supplier-payment-pdf";
 import { buildSupplierPaymentReport } from "@/lib/supplier-payment-helpers";
@@ -96,6 +101,7 @@ export function SupplierPaymentLedger({
   const [archiveModalOpen, setArchiveModalOpen] = useState(false);
   const [pendingDelete, setPendingDelete] =
     useState<SupplierPaymentEntry | null>(null);
+  const [editTarget, setEditTarget] = useState<EditTransactionTarget | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -440,6 +446,16 @@ export function SupplierPaymentLedger({
 
   return (
     <section className="glass-card overflow-hidden rounded-xl">
+      <TransactionEditModal
+        target={editTarget}
+        currency={currency}
+        items={[]}
+        suppliers={suppliers}
+        onOverviewUpdate={onOverviewUpdate}
+        onSuccess={(message) => setNotice(message)}
+        onClose={() => setEditTarget(null)}
+      />
+
       <LiquidGlassModal
         open={archiveModalOpen && activeCycle !== null}
         busy={archiving}
@@ -1063,14 +1079,31 @@ export function SupplierPaymentLedger({
                         </td>
                         {userRole === "owner" && (
                           <td className="whitespace-nowrap px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              aria-label={`Delete payment to ${payment.partyName}`}
-                              onClick={() => setPendingDelete(payment)}
-                              className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:text-rose-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`Edit payment to ${payment.partyName}`}
+                                title="Edit payment"
+                                onClick={() =>
+                                  setEditTarget({
+                                    kind: "supplier_payment",
+                                    payment,
+                                  })
+                                }
+                                className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-accent hover:text-ink"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete payment to ${payment.partyName}`}
+                                title="Delete payment"
+                                onClick={() => setPendingDelete(payment)}
+                                className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </td>
                         )}
                       </tr>
@@ -1129,14 +1162,29 @@ export function SupplierPaymentLedger({
                       </span>
 
                       {userRole === "owner" && (
-                        <button
-                          type="button"
-                          onClick={() => setPendingDelete(payment)}
-                          className="neu-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] text-ink-muted hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          Delete
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditTarget({
+                                kind: "supplier_payment",
+                                payment,
+                              })
+                            }
+                            className="neu-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] text-accent hover:text-ink"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete(payment)}
+                            className="neu-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] text-ink-muted hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Delete
+                          </button>
+                        </div>
                       )}
                     </div>
 

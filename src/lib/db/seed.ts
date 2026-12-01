@@ -8,6 +8,7 @@ import {
 import { hashPassword } from "@/lib/auth";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
 import type {
+  AuditLogEntry,
   Category,
   InventoryItem,
   LedgerEntry,
@@ -31,6 +32,7 @@ export interface SeedDataset {
   expenses?: ShopExpense[];
   weeklyCycles?: WeeklyCycle[];
   supplierPayments?: SupplierPaymentEntry[];
+  auditLogs?: AuditLogEntry[];
 }
 
 export const DEMO_ACCOUNT_PASSWORD = "aliems-demo-pass";
