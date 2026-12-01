@@ -77,6 +77,7 @@ export async function POST(request: Request) {
     const payment = await db.createSupplierPayment({
       tenantId: session.tenantId,
       userId: session.userId,
+      supplierId: data.supplierId,
       partyName: data.partyName,
       amount: data.amount,
       paymentDate: data.paymentDate,

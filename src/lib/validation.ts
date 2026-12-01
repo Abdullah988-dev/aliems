@@ -307,6 +307,7 @@ export const createExpenseSchema = z
 
 export const createSupplierPaymentSchema = z
   .object({
+    supplierId: idString("Supplier ID").optional(),
     partyName: safeText(1, 120, "Supplier / Party name"),
     amount: nonNegativeNumber("Payment amount").refine((n) => n > 0, {
       message: "Payment amount must be greater than zero.",

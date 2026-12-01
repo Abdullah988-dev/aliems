@@ -159,6 +159,7 @@ export interface CreateExpenseInput {
 export interface CreateSupplierPaymentInput {
   tenantId: string;
   userId: string;
+  supplierId?: string;
   partyName: string;
   amount: number;
   paymentDate?: string;

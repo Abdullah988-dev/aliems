@@ -1162,9 +1162,9 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         inventoryCostBalanceAfter: currentInvValue,
         receivableBalanceAfter: currentReceivable,
         reference: `SUP-${Date.now().toString().slice(-5)}`,
-        notes:
-          input.notes?.trim() ||
-          `Supplier balance updated (Old: ${oldBalance} + Bill: ${currentBillAmount} = ${runningBalance})`,
+        notes: input.notes?.trim()
+          ? `${input.notes.trim()} (Old: ${oldBalance} + Bill: ${currentBillAmount} = Updated: ${runningBalance})`
+          : `Supplier balance updated (Old: ${oldBalance} + Bill: ${currentBillAmount} = ${runningBalance})`,
         billDate,
         createdByUserId: input.userId,
         createdAt: nowIso,
@@ -1511,14 +1511,35 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
     return this.withLock(() => {
       const db = this.loadIfNeeded();
       if (!db.supplierPayments) db.supplierPayments = [];
+      if (!Array.isArray(db.suppliers)) db.suppliers = [];
 
-      const partyName = input.partyName.trim();
-      if (!partyName) {
+      const rawPartyName = input.partyName.trim();
+      if (!rawPartyName && !input.supplierId) {
         throw new Error("Supplier / Party name is required.");
       }
       const amount = roundMoney(input.amount);
       if (!Number.isFinite(amount) || amount <= 0) {
         throw new Error("Payment amount must be greater than zero.");
+      }
+
+      let linkedSupplier: SupplierAccount | undefined;
+      if (input.supplierId) {
+        linkedSupplier = db.suppliers.find(
+          (s) => s.tenantId === input.tenantId && s.id === input.supplierId,
+        );
+        if (!linkedSupplier) {
+          throw new Error("Selected supplier was not found in this workspace.");
+        }
+      } else if (rawPartyName) {
+        const lower = rawPartyName.toLowerCase();
+        linkedSupplier = db.suppliers.find(
+          (s) => s.tenantId === input.tenantId && s.supplierNameLower === lower,
+        );
+      }
+
+      const partyName = linkedSupplier ? linkedSupplier.supplierName : rawPartyName;
+      if (!partyName) {
+        throw new Error("Supplier / Party name is required.");
       }
 
       const activeCycle = this.ensureActiveWeeklyCycleMemory(db, input.tenantId);
@@ -1538,9 +1559,26 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
           ? input.paymentDate
           : nowIso.slice(0, 10);
 
+      let balanceBefore: number | undefined;
+      let balanceAfter: number | undefined;
+      if (linkedSupplier) {
+        balanceBefore = roundMoney(linkedSupplier.runningBalance);
+        balanceAfter = roundMoney(balanceBefore - amount);
+        linkedSupplier.runningBalance = balanceAfter;
+        linkedSupplier.updatedAt = nowIso;
+      }
+
+      const entryId = newId("spay");
       const entry: SupplierPaymentEntry = {
-        id: newId("spay"),
+        id: entryId,
         tenantId: input.tenantId,
+        ...(linkedSupplier
+          ? {
+              supplierId: linkedSupplier.id,
+              balanceBefore,
+              balanceAfter,
+            }
+          : {}),
         partyName,
         amount,
         paymentDate,
@@ -1553,6 +1591,31 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
       };
 
       db.supplierPayments.push(entry);
+
+      if (linkedSupplier) {
+        const tenantItems = db.items.filter(
+          (i) => i.tenantId === input.tenantId && !i.isDeleted,
+        );
+        const tenantLedger = db.ledger.filter((l) => l.tenantId === input.tenantId);
+        const currentInvValue = computeInventoryAssetValue(tenantItems);
+        const currentReceivable = computeRunningReceivableBalance(tenantLedger);
+        db.ledger.push({
+          id: newId("led"),
+          tenantId: input.tenantId,
+          type: "SUPPLIER_BALANCE",
+          partyName,
+          inventoryCostDelta: 0,
+          receivableDelta: 0,
+          inventoryCostBalanceAfter: currentInvValue,
+          receivableBalanceAfter: currentReceivable,
+          reference: `SPAY-${entryId.slice(-5).toUpperCase()}`,
+          notes: `Outgoing supplier payment (${entry.paymentMode}) of ${amount} to ${partyName} (Before: ${balanceBefore} → Remaining: ${balanceAfter})${entry.notes ? ` · ${entry.notes}` : ""}`,
+          billDate: paymentDate,
+          createdByUserId: input.userId,
+          createdAt: nowIso,
+        });
+      }
+
       this.persist();
       return { ...entry };
     });
@@ -1562,13 +1625,28 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
     return this.withLock(() => {
       const db = this.loadIfNeeded();
       if (!db.supplierPayments) db.supplierPayments = [];
+      if (!Array.isArray(db.suppliers)) db.suppliers = [];
       const idx = db.supplierPayments.findIndex(
         (p) => p.tenantId === tenantId && p.id === paymentId,
       );
       if (idx === -1) {
         throw new Error("Supplier payment record not found in this workspace.");
       }
+      const existing = db.supplierPayments[idx];
       db.supplierPayments.splice(idx, 1);
+
+      if (existing.supplierId) {
+        const linkedSupplier = db.suppliers.find(
+          (s) => s.tenantId === tenantId && s.id === existing.supplierId,
+        );
+        if (linkedSupplier) {
+          linkedSupplier.runningBalance = roundMoney(
+            linkedSupplier.runningBalance + existing.amount,
+          );
+          linkedSupplier.updatedAt = new Date().toISOString();
+        }
+      }
+
       this.persist();
     });
   }

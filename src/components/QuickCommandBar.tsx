@@ -11,7 +11,6 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { getCurrentWeekLabel } from "@/lib/accounting";
 import {
   EXPENSE_CATEGORIES,
   normalizeExpenseCategory,
@@ -25,8 +24,9 @@ import type {
   InventoryItem,
   QuickCommandResult,
   SupplierAccount,
+  SupplierPaymentEntry,
+  SupplierPaymentMode,
   TenantOverview,
-  WeeklySettlement,
 } from "@/types/domain";
 
 interface QuickCommandBarProps {
@@ -106,9 +106,10 @@ export function QuickCommandBar({
   const [qtyInput, setQtyInput] = useState("1");
   const [unitPriceInput, setUnitPriceInput] = useState("");
   const [partyNameInput, setPartyNameInput] = useState("");
+  const [selectedSupplierId, setSelectedSupplierId] = useState("");
   const [notesInput, setNotesInput] = useState("");
-  const [paymentMethod, setPaymentMethod] =
-    useState<WeeklySettlement["settlementMethod"]>("cash_handover");
+  const [supplierPayMode, setSupplierPayMode] =
+    useState<SupplierPaymentMode>("Cash");
   const [expenseTitleInput, setExpenseTitleInput] = useState("");
   const [expenseCategoryInput, setExpenseCategoryInput] =
     useState<ExpenseCategory>("Other");
@@ -154,8 +155,14 @@ export function QuickCommandBar({
     setQtyInput(String(Math.max(1, next.quantity || 1)));
     setUnitPriceInput(next.unitPrice > 0 ? String(next.unitPrice) : "");
     setPartyNameInput(next.partyName || "");
+    const matchedSup = suppliers.find(
+      (s) =>
+        s.supplierName.trim().toLowerCase() ===
+        (next.partyName || "").trim().toLowerCase(),
+    );
+    setSelectedSupplierId(matchedSup?.id || "");
     setNotesInput(next.notes || "");
-    setPaymentMethod("cash_handover");
+    setSupplierPayMode(next.paymentMode === "Online" ? "Bank / Online" : "Cash");
     setExpenseTitleInput(next.brandOrName || "Daily Shop Expense");
     setExpenseCategoryInput(normalizeExpenseCategory(next.category));
     setExpenseDateInput(
@@ -403,7 +410,7 @@ export function QuickCommandBar({
       return;
     }
 
-    // SUPPLIER_PAYMENT intent -> records settlement entry cleanly under tenantId
+    // SUPPLIER_PAYMENT intent -> records outgoing supplier payment & deducts supplier Updated Balance
     const paymentAmount =
       validUnitPrice >= 0 ? Math.round((validQty || 1) * validUnitPrice * 100) / 100 : 0;
     if (paymentAmount <= 0) {
@@ -411,27 +418,44 @@ export function QuickCommandBar({
       return;
     }
 
+    const linkedSupplier = selectedSupplierId
+      ? suppliers.find((s) => s.id === selectedSupplierId)
+      : suppliers.find(
+          (s) =>
+            s.supplierName.trim().toLowerCase() ===
+            partyNameInput.trim().toLowerCase(),
+        );
+    const resolvedParty =
+      linkedSupplier?.supplierName || partyNameInput.trim() || "Walk-in Supplier";
+
     setCommitting(true);
     try {
-      const res = await fetch("/api/settlements", {
+      const res = await fetch("/api/supplier-payments", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify({
-          settledAmount: paymentAmount,
-          weekLabel: getCurrentWeekLabel(),
-          recipientName: partyNameInput.trim() || undefined,
-          settlementMethod: paymentMethod,
+          ...(linkedSupplier ? { supplierId: linkedSupplier.id } : {}),
+          partyName: resolvedParty,
+          amount: paymentAmount,
+          paymentMode: supplierPayMode,
           notes: notesInput.trim() || "AI Quick Payment Entry",
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to record payment.");
+      if (!res.ok || !data.overview) {
+        throw new Error(data.error || "Failed to record payment.");
+      }
 
       onOverviewUpdate(data.overview as TenantOverview);
-      const msg = `Recorded payment of ${formatCurrency(paymentAmount, currency)}${partyNameInput.trim() ? ` to ${partyNameInput.trim()}` : ""}.`;
+      const savedPay = data.payment as SupplierPaymentEntry | undefined;
+      const remNote =
+        savedPay && typeof savedPay.balanceAfter === "number"
+          ? ` (Remaining Balance: ${formatCurrency(savedPay.balanceAfter, currency)})`
+          : "";
+      const msg = `Recorded payment of ${formatCurrency(paymentAmount, currency)} to ${savedPay?.partyName || resolvedParty}.${remNote}`;
       setPreview(null);
       setCommand("");
       setLocalSuccess(msg);
@@ -855,24 +879,48 @@ export function QuickCommandBar({
               </div>
             </>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                  Supplier / Recipient
+                  Select Saved Supplier
+                </label>
+                <select
+                  value={selectedSupplierId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedSupplierId(id);
+                    const found = suppliers.find((s) => s.id === id);
+                    if (found) setPartyNameInput(found.supplierName);
+                  }}
+                  className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
+                >
+                  <option value="">-- Custom / Manual Party --</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.supplierName} (Bal: {formatCurrency(s.runningBalance, currency)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                  Supplier / Party Name
                 </label>
                 <input
                   type="text"
-                  list="ai-quick-suppliers-list"
                   value={partyNameInput}
-                  onChange={(e) => setPartyNameInput(e.target.value)}
-                  placeholder="Supplier or recipient name"
+                  onChange={(e) => {
+                    setPartyNameInput(e.target.value);
+                    const exact = suppliers.find(
+                      (s) =>
+                        s.supplierName.trim().toLowerCase() ===
+                        e.target.value.trim().toLowerCase(),
+                    );
+                    setSelectedSupplierId(exact ? exact.id : "");
+                  }}
+                  placeholder="Supplier or party name"
                   className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
                 />
-                <datalist id="ai-quick-suppliers-list">
-                  {suppliers.map((s) => (
-                    <option key={s.id} value={s.supplierName} />
-                  ))}
-                </datalist>
               </div>
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
@@ -890,21 +938,17 @@ export function QuickCommandBar({
               </div>
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                  Method
+                  Payment Mode
                 </label>
                 <select
-                  value={paymentMethod}
+                  value={supplierPayMode}
                   onChange={(e) =>
-                    setPaymentMethod(
-                      e.target.value as WeeklySettlement["settlementMethod"],
-                    )
+                    setSupplierPayMode(e.target.value as SupplierPaymentMode)
                   }
                   className="neu-input min-h-[42px] w-full rounded-lg px-3 text-xs sm:h-10"
                 >
-                  <option value="cash_handover">Cash Handover</option>
-                  <option value="bank_transfer">Bank Transfer</option>
-                  <option value="cheque">Cheque</option>
-                  <option value="other">Other</option>
+                  <option value="Cash">Cash</option>
+                  <option value="Bank / Online">Bank / Online</option>
                 </select>
               </div>
             </div>

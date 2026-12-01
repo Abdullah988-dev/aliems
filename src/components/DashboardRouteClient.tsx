@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AuthGuard } from "@/components/AuthGuard";
 import { DashboardShell, type DashboardTab } from "@/components/DashboardShell";
@@ -17,6 +17,10 @@ export function DashboardRouteClient({
 }: DashboardRouteClientProps) {
   const router = useRouter();
   const [overview, setOverview] = useState<TenantOverview | null>(initialOverview);
+
+  useEffect(() => {
+    setOverview(initialOverview);
+  }, [initialOverview]);
 
   return (
     <AuthGuard overview={overview} loginRedirect="/login">

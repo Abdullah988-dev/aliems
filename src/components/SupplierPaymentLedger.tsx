@@ -1,10 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   CalendarRange,
+  Check,
   CheckCircle2,
+  ChevronDown,
   FileDown,
   History,
   Loader2,
@@ -33,6 +35,7 @@ interface SupplierPaymentLedgerProps {
   suppliers: SupplierAccount[];
   weeklyCycles: WeeklyCycle[];
   supplierPayments: SupplierPaymentEntry[];
+  preselectedSupplier?: { id: string; name: string; nonce: number } | null;
   onOverviewUpdate: (overview: TenantOverview) => void;
 }
 
@@ -43,6 +46,7 @@ export function SupplierPaymentLedger({
   suppliers,
   weeklyCycles,
   supplierPayments,
+  preselectedSupplier = null,
   onOverviewUpdate,
 }: SupplierPaymentLedgerProps) {
   const activeCycle = useMemo(
@@ -64,13 +68,27 @@ export function SupplierPaymentLedger({
   const [partyFilter, setPartyFilter] = useState("");
 
   // Form states for logging an outgoing supplier/party payment
+  const [selectedSupplierId, setSelectedSupplierId] = useState<string>("");
   const [partyName, setPartyName] = useState("");
+  const [supplierMenuOpen, setSupplierMenuOpen] = useState(false);
   const [amount, setAmount] = useState("");
   const [paymentDate, setPaymentDate] = useState(() =>
     new Date().toISOString().slice(0, 10),
   );
   const [paymentMode, setPaymentMode] = useState<SupplierPaymentMode>("Cash");
   const [notes, setNotes] = useState("");
+
+  const supplierDropdownRef = useRef<HTMLDivElement | null>(null);
+  const paymentFormRef = useRef<HTMLFormElement | null>(null);
+
+  useEffect(() => {
+    if (!preselectedSupplier) return;
+    setSelectedSupplierId(preselectedSupplier.id);
+    setPartyName(preselectedSupplier.name);
+    setSupplierMenuOpen(false);
+    setError(null);
+    paymentFormRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [preselectedSupplier]);
 
   const [saving, setSaving] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -96,10 +114,75 @@ export function SupplierPaymentLedger({
     [weeklyCycles],
   );
 
+  useEffect(() => {
+    function handleOutsideClick(event: MouseEvent) {
+      if (
+        supplierDropdownRef.current &&
+        !supplierDropdownRef.current.contains(event.target as Node)
+      ) {
+        setSupplierMenuOpen(false);
+      }
+    }
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setSupplierMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOutsideClick);
+    window.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+      window.removeEventListener("keydown", handleEscape);
+    };
+  }, []);
+
+  // Sort active suppliers alphabetically so dropdown reflects any newly added profile immediately
+  const sortedSuppliers = useMemo(
+    () =>
+      [...suppliers].sort((a, b) =>
+        a.supplierName.localeCompare(b.supplierName),
+      ),
+    [suppliers],
+  );
+
+  // Live filtered dropdown list based on typed text
+  const filteredSuppliers = useMemo(() => {
+    const q = partyName.trim().toLowerCase();
+    if (!q) return sortedSuppliers;
+    return sortedSuppliers.filter((s) =>
+      s.supplierName.toLowerCase().includes(q),
+    );
+  }, [sortedSuppliers, partyName]);
+
+  // Strictly resolved linked SupplierAccount (explicit ID selection or exact case-insensitive match)
+  const linkedSupplier = useMemo(() => {
+    if (selectedSupplierId) {
+      const byId = suppliers.find((s) => s.id === selectedSupplierId);
+      if (byId) return byId;
+    }
+    const trimmedLower = partyName.trim().toLowerCase();
+    if (!trimmedLower) return null;
+    return (
+      suppliers.find(
+        (s) => s.supplierName.trim().toLowerCase() === trimmedLower,
+      ) ?? null
+    );
+  }, [suppliers, selectedSupplierId, partyName]);
+
+  const parsedAmountNum = Number(amount);
+  const validPaymentPreview =
+    amount.trim() !== "" && Number.isFinite(parsedAmountNum) && parsedAmountNum > 0
+      ? parsedAmountNum
+      : 0;
+  const projectedSupplierBalance = linkedSupplier
+    ? Math.round((linkedSupplier.runningBalance - validPaymentPreview + Number.EPSILON) * 100) /
+      100
+    : null;
+
   // Combine saved suppliers + any manually typed parties from past payments
   const partySuggestions = useMemo(() => {
     const unique = new Map<string, string>();
-    for (const s of suppliers) {
+    for (const s of sortedSuppliers) {
       const name = s.supplierName.trim();
       if (name && !unique.has(name.toLowerCase())) {
         unique.set(name.toLowerCase(), name);
@@ -112,7 +195,7 @@ export function SupplierPaymentLedger({
       }
     }
     return Array.from(unique.values()).sort((a, b) => a.localeCompare(b));
-  }, [suppliers, supplierPayments]);
+  }, [sortedSuppliers, supplierPayments]);
 
   const activeCyclePayments = useMemo(() => {
     if (!activeCycle) return [];
@@ -227,7 +310,8 @@ export function SupplierPaymentLedger({
           "X-Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify({
-          partyName: cleanParty,
+          ...(linkedSupplier ? { supplierId: linkedSupplier.id } : {}),
+          partyName: linkedSupplier ? linkedSupplier.supplierName : cleanParty,
           amount: parsedAmt,
           paymentDate,
           paymentMode,
@@ -241,10 +325,17 @@ export function SupplierPaymentLedger({
       }
 
       onOverviewUpdate(data.overview as TenantOverview);
+      const savedPayment = data.payment as SupplierPaymentEntry | undefined;
+      const balanceNote =
+        savedPayment && typeof savedPayment.balanceAfter === "number"
+          ? ` Remaining Supplier Balance: ${formatCurrency(savedPayment.balanceAfter, currency)}.`
+          : "";
       setNotice(
-        `Saved ${paymentMode} payment of ${formatCurrency(parsedAmt, currency)} to "${cleanParty}".`,
+        `Saved ${paymentMode} payment of ${formatCurrency(parsedAmt, currency)} to "${savedPayment?.partyName || cleanParty}".${balanceNote}`,
       );
+      setSelectedSupplierId("");
       setPartyName("");
+      setSupplierMenuOpen(false);
       setAmount("");
       setNotes("");
 
@@ -440,8 +531,14 @@ export function SupplierPaymentLedger({
           {userRole === "owner" ? (
             <button
               type="button"
-              disabled={!activeCycle || archiving}
-              onClick={() => setArchiveModalOpen(true)}
+              disabled={archiving}
+              onClick={() => {
+                if (!activeCycle) {
+                  setError("No active weekly cycle loaded yet. Try reloading or recording a payment first.");
+                  return;
+                }
+                setArchiveModalOpen(true);
+              }}
               className="neu-btn inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium text-ink disabled:opacity-50"
             >
               <Archive className="h-3.5 w-3.5 text-accent" />
@@ -468,8 +565,9 @@ export function SupplierPaymentLedger({
           </div>
         )}
 
-        {/* Record Outgoing Payment Form (supports manual any-party names) */}
+        {/* Record Outgoing Payment Form (Reactive Searchable Supplier Dropdown + Linked Balance Deduction) */}
         <form
+          ref={paymentFormRef}
           onSubmit={handleRecordPayment}
           className="glass-subpanel space-y-4 rounded-xl p-4"
         >
@@ -485,20 +583,154 @@ export function SupplierPaymentLedger({
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-12">
-            <div className="lg:col-span-4">
-              <label className="mb-1.5 block text-xs font-medium text-ink-secondary">
-                Supplier / Party Name *
+            {/* Searchable Reactive Supplier / Party Dropdown */}
+            <div ref={supplierDropdownRef} className="relative lg:col-span-4">
+              <label className="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-ink-secondary">
+                <span>Supplier / Party Name *</span>
+                <span className="text-[11px] text-ink-muted">
+                  {sortedSuppliers.length} active supplier{sortedSuppliers.length === 1 ? "" : "s"}
+                </span>
               </label>
-              <input
-                type="text"
-                list="supplier-party-suggestions"
-                value={partyName}
-                onChange={(e) => setPartyName(e.target.value)}
-                placeholder="Type any name (e.g., Haier Depot / Usman)"
-                maxLength={120}
-                required
-                className="neu-input w-full rounded-lg px-3 py-2.5 text-sm text-ink outline-none"
-              />
+              <div className="relative flex items-center">
+                <input
+                  type="text"
+                  role="combobox"
+                  aria-expanded={supplierMenuOpen}
+                  aria-controls="supplier-payment-combobox-list"
+                  aria-autocomplete="list"
+                  value={partyName}
+                  onFocus={() => setSupplierMenuOpen(true)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setPartyName(nextVal);
+                    setSupplierMenuOpen(true);
+                    const exact = sortedSuppliers.find(
+                      (s) =>
+                        s.supplierName.trim().toLowerCase() ===
+                        nextVal.trim().toLowerCase(),
+                    );
+                    setSelectedSupplierId(exact ? exact.id : "");
+                  }}
+                  placeholder={
+                    sortedSuppliers.length > 0
+                      ? "Select supplier or type party name..."
+                      : "Type supplier / party name..."
+                  }
+                  maxLength={120}
+                  required
+                  className="neu-input w-full rounded-lg py-2.5 pl-3 pr-14 text-sm text-ink outline-none"
+                />
+                {partyName && (
+                  <button
+                    type="button"
+                    aria-label="Clear selected supplier"
+                    onClick={() => {
+                      setSelectedSupplierId("");
+                      setPartyName("");
+                      setSupplierMenuOpen(true);
+                    }}
+                    className="absolute right-8 rounded p-1 text-ink-muted hover:text-ink"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Toggle suppliers dropdown"
+                  onClick={() => setSupplierMenuOpen((prev) => !prev)}
+                  className="absolute right-2 rounded p-1 text-ink-muted hover:text-ink"
+                >
+                  <ChevronDown
+                    className={`h-4 w-4 transition-transform ${
+                      supplierMenuOpen ? "rotate-180 text-accent" : ""
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {supplierMenuOpen && (
+                <div
+                  id="supplier-payment-combobox-list"
+                  role="listbox"
+                  className="glass-drawer absolute left-0 right-0 z-30 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-cyan-400/30 p-1.5 shadow-xl"
+                >
+                  {filteredSuppliers.length > 0 ? (
+                    <>
+                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                        Active Suppliers ({filteredSuppliers.length})
+                      </div>
+                      {filteredSuppliers.map((sup) => {
+                        const isSelected = linkedSupplier?.id === sup.id;
+                        return (
+                          <button
+                            key={sup.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onClick={() => {
+                              setSelectedSupplierId(sup.id);
+                              setPartyName(sup.supplierName);
+                              setSupplierMenuOpen(false);
+                              setError(null);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                              isSelected
+                                ? "border border-cyan-400 bg-cyan-500/15 font-semibold text-ink"
+                                : "text-ink hover:bg-cyan-500/10"
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              {isSelected ? (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                              ) : null}
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-ink">
+                                  {sup.supplierName}
+                                </div>
+                                {sup.billDate ? (
+                                  <div className="text-[10px] text-ink-muted">
+                                    Last Bill: {sup.billDate}
+                                  </div>
+                                ) : null}
+                              </div>
+                            </div>
+                            <span className="tabular-nums shrink-0 rounded-md bg-cyan-500/10 px-2 py-0.5 text-[11px] font-semibold text-accent">
+                              Bal: {formatCurrency(sup.runningBalance, currency)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  ) : (
+                    <div className="px-3 py-2 text-xs text-ink-muted">
+                      No matching saved supplier profile.
+                    </div>
+                  )}
+
+                  {partyName.trim() &&
+                    !sortedSuppliers.some(
+                      (s) =>
+                        s.supplierName.trim().toLowerCase() ===
+                        partyName.trim().toLowerCase(),
+                    ) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedSupplierId("");
+                          setSupplierMenuOpen(false);
+                        }}
+                        className="mt-1 flex w-full items-center justify-between gap-2 rounded-lg border border-dashed border-cyan-400/40 bg-cyan-500/5 px-2.5 py-2 text-left text-xs text-ink hover:bg-cyan-500/10"
+                      >
+                        <span>
+                          Use one-off party: &ldquo;{partyName.trim()}&rdquo;
+                        </span>
+                        <span className="text-[10px] font-medium text-ink-muted">
+                          Manual entry
+                        </span>
+                      </button>
+                    )}
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-2">
@@ -578,6 +810,50 @@ export function SupplierPaymentLedger({
                 className="neu-input w-full rounded-lg px-3 py-2 text-xs text-ink outline-none"
               />
             </div>
+
+            {linkedSupplier && (
+              <div className="sm:col-span-2 lg:col-span-12">
+                <div className="glass-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-400/30 bg-cyan-500/10 px-4 py-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                    <div>
+                      <span className="text-ink-muted">Linked Supplier: </span>
+                      <span className="font-semibold text-ink">
+                        {linkedSupplier.supplierName}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-ink-muted">Current Updated Balance: </span>
+                      <span className="tabular-nums font-semibold text-warning">
+                        {formatCurrency(linkedSupplier.runningBalance, currency)}
+                      </span>
+                    </div>
+                    {validPaymentPreview > 0 && projectedSupplierBalance !== null && (
+                      <div>
+                        <span className="text-ink-muted">Remaining After Payment: </span>
+                        <span
+                          className={`tabular-nums font-semibold ${
+                            projectedSupplierBalance <= 0
+                              ? "text-success"
+                              : "text-accent"
+                          }`}
+                        >
+                          {formatCurrency(projectedSupplierBalance, currency)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {linkedSupplier.runningBalance > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setAmount(String(linkedSupplier.runningBalance))}
+                      className="neu-btn rounded-lg px-3 py-1.5 text-[11px] font-medium text-accent"
+                    >
+                      Pay Full Balance ({formatCurrency(linkedSupplier.runningBalance, currency)})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </form>
 
@@ -751,6 +1027,14 @@ export function SupplierPaymentLedger({
                           >
                             {payment.partyName}
                           </button>
+                          {typeof payment.balanceAfter === "number" && (
+                            <div className="mt-0.5 tabular-nums text-[10px] text-ink-muted">
+                              Balance: {formatCurrency(payment.balanceBefore ?? 0, currency)} →{" "}
+                              <span className="font-semibold text-accent">
+                                {formatCurrency(payment.balanceAfter, currency)}
+                              </span>
+                            </div>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-4 py-3">
                           <span className="glass-subpanel inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium text-ink-secondary">
@@ -822,6 +1106,11 @@ export function SupplierPaymentLedger({
                         <div className="tabular-nums text-sm font-semibold text-accent">
                           {formatCurrency(payment.amount, currency)}
                         </div>
+                        {typeof payment.balanceAfter === "number" && (
+                          <div className="tabular-nums text-[10px] text-ink-muted">
+                            Rem: {formatCurrency(payment.balanceAfter, currency)}
+                          </div>
+                        )}
                       </div>
                     </div>
 

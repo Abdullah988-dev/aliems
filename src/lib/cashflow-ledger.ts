@@ -5,6 +5,7 @@ import type {
   InventoryItem,
   LedgerEntry,
   SupplierAccount,
+  SupplierPaymentEntry,
   Tenant,
   WeeklyCashFlowReportData,
   WeeklySettlement,
@@ -155,6 +156,7 @@ export interface BuildCashFlowReportParams {
   items: InventoryItem[];
   ledger: LedgerEntry[];
   settlements: WeeklySettlement[];
+  supplierPayments?: SupplierPaymentEntry[];
   supplierSelector: string;
   periodType: CashFlowPeriodType;
   startDate?: string;
@@ -239,6 +241,9 @@ export function buildWeeklyCashFlowReport(
   const tenantLedger = params.ledger.filter((l) => l.tenantId === tenant.id);
   const tenantSettlements = params.settlements.filter(
     (s) => s.tenantId === tenant.id,
+  );
+  const tenantSupplierPayments = (params.supplierPayments || []).filter(
+    (p) => p.tenantId === tenant.id,
   );
 
   const selectorLower = supplierSelector.trim().toLowerCase();
@@ -412,7 +417,7 @@ export function buildWeeklyCashFlowReport(
     }
   }
 
-  // 3. Merge supplier payments from WeeklySettlement records matching supplierName
+  // 3. Merge supplier payments from WeeklySettlement & Weekly Supplier Payments matching this supplier
   const matchedSettlements = tenantSettlements
     .filter((s) => s.recipientName?.trim().toLowerCase() === targetLower)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -439,6 +444,32 @@ export function buildWeeklyCashFlowReport(
       sourceType: "payment",
       paymentMethod: methodBadge,
       reference: stl.reference,
+    });
+  }
+
+  const matchedOutgoingPayments = tenantSupplierPayments
+    .filter(
+      (p) =>
+        p.supplierId === matchedSupplier.id ||
+        (!p.supplierId && p.partyName.trim().toLowerCase() === targetLower),
+    )
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  for (const pay of matchedOutgoingPayments) {
+    const paid = roundMoney(pay.amount);
+    if (paid <= 0) continue;
+    const methodBadge = pay.paymentMode === "Bank / Online" ? "BANK" : "CASH";
+    const descBase = pay.notes?.trim() || `Supplier Payment (${pay.paymentMode})`;
+    events.push({
+      date: toIsoDateOnly(pay.paymentDate || pay.createdAt),
+      timestamp: pay.createdAt,
+      order: 1,
+      thisWeekAmount: 0,
+      amountPaid: paid,
+      description: descBase,
+      sourceType: "payment",
+      paymentMethod: methodBadge,
+      reference: `SPAY-${pay.id.slice(-5).toUpperCase()}`,
     });
   }
 

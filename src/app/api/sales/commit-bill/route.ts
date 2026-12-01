@@ -12,6 +12,8 @@ import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { validateSaleBillCommit } from "@/lib/sale-bill-helpers";
 import { commitSaleBillSchema, formatZodError } from "@/lib/validation";
 
+export const dynamic = "force-dynamic";
+
 export async function POST(request: Request) {
   const limited = enforceApiRateLimit(request, "sales:commit-bill", 30, 60 * 1000);
   if (limited) return limited;

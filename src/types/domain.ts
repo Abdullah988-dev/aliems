@@ -158,8 +158,14 @@ export interface WeeklyCycle {
 export interface SupplierPaymentEntry {
   id: string;
   tenantId: string;
+  /** Optional linked supplier account ID when paid to a tracked supplier profile. */
+  supplierId?: string;
   partyName: string;
   amount: number;
+  /** Linked supplier's payable balance immediately before this outgoing payment. */
+  balanceBefore?: number;
+  /** Linked supplier's payable balance immediately after subtracting this payment. */
+  balanceAfter?: number;
   paymentDate: string;
   paymentMode: SupplierPaymentMode;
   notes?: string;
@@ -246,6 +252,10 @@ export interface ScannedSaleBillItem {
   quantity: number;
   saleUnitPrice: number;
   lineTotal: number;
+  /** Literal line total extracted by OCR prior to independent Qty × Unit Price recalculation. */
+  ocrLineTotal?: number;
+  /** True when OCR line total disagreed with Qty × Unit Price or unit price needs manual verification. */
+  mathMismatch?: boolean;
   confidence: SaleItemConfidence;
 }
 
@@ -256,6 +266,10 @@ export interface ScannedSaleBillPayload {
   billDate: string;
   items: ScannedSaleBillItem[];
   grandTotal: number;
+  /** Literal grand total printed on the physical invoice prior to itemized sum verification. */
+  ocrGrandTotal?: number | null;
+  hasMathMismatch?: boolean;
+  mathWarnings?: string[];
   amountPaid: number;
   notes: string;
 }

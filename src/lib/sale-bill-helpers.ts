@@ -37,13 +37,21 @@ export function normalizeScannedSaleItem(params: {
 
   const rawUnitPrice = Number(raw.saleUnitPrice);
   const rawLineTotal = Number(raw.lineTotal);
+  const ocrLineTotal =
+    Number.isFinite(rawLineTotal) && rawLineTotal > 0 ? roundMoney(rawLineTotal) : undefined;
 
   let saleUnitPrice =
     Number.isFinite(rawUnitPrice) && rawUnitPrice >= 0 ? roundMoney(rawUnitPrice) : 0;
-  if (saleUnitPrice === 0 && Number.isFinite(rawLineTotal) && rawLineTotal > 0) {
-    saleUnitPrice = roundMoney(rawLineTotal / quantity);
+  if (saleUnitPrice === 0 && ocrLineTotal !== undefined && ocrLineTotal > 0) {
+    saleUnitPrice = roundMoney(ocrLineTotal / quantity);
   }
+  // Independent mandatory recalculation: Qty × Unit Sale Price
   const lineTotal = roundMoney(quantity * saleUnitPrice);
+
+  // Detect discrepancy between physical printed lineTotal and independent Qty × Unit Price
+  const lineMismatch =
+    saleUnitPrice <= 0 ||
+    (ocrLineTotal !== undefined && Math.abs(lineTotal - ocrLineTotal) >= 0.01);
 
   let matchedItem: InventoryItem | null = null;
   const candidateId = typeof raw.matchedItemId === "string" ? raw.matchedItemId.trim() : "";
@@ -65,7 +73,7 @@ export function normalizeScannedSaleItem(params: {
         ? "medium"
         : "low";
 
-  if (!matchedItem) {
+  if (!matchedItem || saleUnitPrice <= 0) {
     confidence = "low";
   }
 
@@ -78,6 +86,8 @@ export function normalizeScannedSaleItem(params: {
     quantity,
     saleUnitPrice,
     lineTotal,
+    ocrLineTotal,
+    mathMismatch: lineMismatch,
     confidence,
   };
 }
@@ -115,12 +125,41 @@ export function normalizeScannedSaleBillPayload(params: {
   const computedTotal = roundMoney(
     normalizedItems.reduce((sum, row) => sum + roundMoney(row.lineTotal), 0),
   );
+  const rawPrintedGrand =
+    typeof raw.grandTotal === "number" && Number.isFinite(raw.grandTotal) && raw.grandTotal > 0
+      ? roundMoney(raw.grandTotal)
+      : null;
+
+  // Enforce itemized mathematical sum when rows exist so totals never drift from Qty × Price
   const grandTotal =
-    computedTotal > 0
-      ? computedTotal
-      : typeof raw.grandTotal === "number" && Number.isFinite(raw.grandTotal) && raw.grandTotal > 0
-        ? roundMoney(raw.grandTotal)
-        : 0;
+    normalizedItems.length > 0 ? computedTotal : rawPrintedGrand ?? 0;
+
+  const mathWarnings: string[] = [];
+  normalizedItems.forEach((row, idx) => {
+    if (row.saleUnitPrice <= 0) {
+      mathWarnings.push(
+        `Row ${idx + 1} (${row.rawItemName}): Unit price was illegible or zero on the bill — enter the exact unit rate manually.`,
+      );
+    } else if (
+      row.ocrLineTotal !== undefined &&
+      Math.abs(row.lineTotal - row.ocrLineTotal) >= 0.01
+    ) {
+      mathWarnings.push(
+        `Row ${idx + 1} (${row.rawItemName}): Qty (${row.quantity}) × Unit (${row.saleUnitPrice}) = ${row.lineTotal}, whereas bill printed ${row.ocrLineTotal}. Verify before confirming.`,
+      );
+    }
+  });
+
+  if (
+    rawPrintedGrand !== null &&
+    Math.abs(computedTotal - rawPrintedGrand) >= 0.01
+  ) {
+    mathWarnings.push(
+      `Bill printed total (${rawPrintedGrand}) differs from exact sum of itemized rows (${computedTotal}). Check Qty & Unit Price above.`,
+    );
+  }
+
+  const hasMathMismatch = mathWarnings.length > 0;
 
   const rawPaid = Number(raw.amountPaid);
   const amountPaid =
@@ -142,6 +181,9 @@ export function normalizeScannedSaleBillPayload(params: {
     billDate,
     items: normalizedItems,
     grandTotal,
+    ocrGrandTotal: rawPrintedGrand,
+    hasMathMismatch,
+    mathWarnings,
     amountPaid,
     notes,
   };

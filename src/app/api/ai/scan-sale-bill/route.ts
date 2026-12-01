@@ -8,6 +8,8 @@ import { getDb } from "@/lib/db";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
 import { normalizeScannedSaleBillPayload } from "@/lib/sale-bill-helpers";
 
+export const dynamic = "force-dynamic";
+
 export async function POST(request: Request) {
   const limited = enforceApiRateLimit(request, "ai:scan-sale-bill", 20, 15 * 60 * 1000);
   if (limited) return limited;
@@ -51,33 +53,33 @@ export async function POST(request: Request) {
       name: item.name,
       category: categoryMap.get(item.categoryId) || "",
       qtyOnHand: item.qtyOnHand,
-      unitCostPrice: item.unitCostPrice,
-      targetSalePrice: item.targetSalePrice ?? null,
     }));
 
     const prompt = [
-      "You are an expert OCR and sales-invoice extractor for a Pakistani electronics, home appliances, and mobile retail/wholesale distributor.",
-      "Inspect the attached handwritten OR printed Customer Sale Bill / Cash Memo / Shop Bill Book invoice photo (which may contain English, Urdu, or Roman Urdu handwriting/numbers).",
-      "Extract every sold line item and match it to the closest inventory SKU in the tenant catalog JSON below.",
-      "Rules:",
-      "- customerName: customer name written on the bill, or 'Walk-in Customer' if absent.",
-      "- customerPhone: phone number if written, else empty string.",
-      "- invoiceNumber: receipt/bill book serial number if visible, else empty string.",
-      "- billDate: YYYY-MM-DD if written (or exact date normalized), else empty string.",
-      "- For each sold line item in items:",
-      "  * matchedItemId: exact '_id' string from the catalog below that best matches the item, or empty string if uncertain.",
-      "  * rawItemName: exact line text read from the bill.",
-      "  * brandOrName: clean brand/product name.",
-      "  * modelOrType: extracted model/type/variant (e.g. 'AC/DC', '770', '1.5T').",
-      "  * quantity: positive integer (default 1 if unclear).",
-      "  * saleUnitPrice: numeric per-unit selling price from the bill. If only a line total is written alongside qty > 1, compute lineTotal / quantity accurately.",
-      "  * lineTotal: quantity * saleUnitPrice.",
-      "  * confidence: 'high', 'medium', or 'low' depending on handwriting clarity and SKU match certainty.",
-      "- grandTotal: total billed amount.",
-      "- amountPaid: advance/paid/received amount if written on the receipt, otherwise equal to grandTotal.",
-      "- notes: concise receipt summary.",
-      "- Do NOT invent items not written on the invoice.",
-      `Active tenant inventory catalog:\n${JSON.stringify(catalogSnapshot)}`,
+      "You are an ultra-strict OCR & forensic invoice reader for a Pakistani electronics, home appliances, and mobile retail/wholesale shop.",
+      "Inspect the attached handwritten OR printed Customer Sale Bill / Cash Memo / Shop Bill Book invoice photo (English, Urdu, or Roman Urdu).",
+      "CRITICAL ZERO-HALLUCINATION RULES:",
+      "1. STRICT VISUAL READING ONLY — NEVER auto-fill, estimate, round, or invent any prices or quantities from catalog knowledge or assumption. Read ONLY the exact numbers physically visible on the bill.",
+      "2. STRICT FULL ITEMIZATION — Return EVERY individual line item on the bill as its own separate object in 'items'. NEVER merge or consolidate multiple items into a single lump-sum line.",
+      "3. EXACT QUANTITY & PRICE EXTRACTION:",
+      "   - customerName: exact customer name written on the bill, or 'Walk-in Customer' if absent.",
+      "   - customerPhone: phone number if written, else empty string.",
+      "   - invoiceNumber: receipt/bill book serial number if visible, else empty string.",
+      "   - billDate: YYYY-MM-DD if written on the bill, else empty string.",
+      "   - For EVERY separate row in 'items':",
+      "     * matchedItemId: exact '_id' string from the catalog below that best matches the written product/model, or empty string if uncertain.",
+      "     * rawItemName: verbatim line item text read from the bill.",
+      "     * brandOrName: extracted brand/product name.",
+      "     * modelOrType: extracted model/type/variant (e.g. 'AC/DC', '770', '1.5T').",
+      "     * quantity: exact positive whole quantity written for this row (default 1 only if qty column is blank/implied single unit).",
+      "     * saleUnitPrice: exact numeric PER-UNIT selling price literally written on this row. If the row prints ONLY a total amount alongside quantity > 1 without a separate unit rate, set saleUnitPrice = lineTotal / quantity ONLY when both numbers are clearly visible; otherwise set saleUnitPrice = 0.",
+      "     * lineTotal: exact numeric row total written on the bill for this row (or 0 if illegible).",
+      "     * confidence: 'high' only if item name, qty, and prices are crisp & clear; 'medium' if handwriting is slightly ambiguous; 'low' if price/qty/SKU match is uncertain or illegible.",
+      "   - grandTotal: exact grand total number printed/written at the bottom of the bill (or 0 if not visible).",
+      "   - amountPaid: exact received/cash paid amount written on the receipt, or grandTotal if not separately specified.",
+      "   - notes: concise summary of bill notes or payment remarks.",
+      "4. NEVER fabricate items or numbers that are not printed/handwritten on the document.",
+      `Active tenant inventory catalog (for SKU name matching ONLY — contains no prices):\n${JSON.stringify(catalogSnapshot)}`,
     ].join("\n");
 
     const requestBody = JSON.stringify({

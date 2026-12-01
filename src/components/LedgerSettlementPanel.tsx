@@ -60,6 +60,11 @@ export function LedgerSettlementPanel({
   const [pdfInitialSupplierId, setPdfInitialSupplierId] = useState<
     string | undefined
   >(undefined);
+  const [preselectedSupplier, setPreselectedSupplier] = useState<{
+    id: string;
+    name: string;
+    nonce: number;
+  } | null>(null);
 
   const itemBrandById = useMemo(
     () => new Map(items.map((it) => [it.id, it.brand])),
@@ -90,9 +95,26 @@ export function LedgerSettlementPanel({
     if (submitting) return;
     setError(null);
     setSuccessMsg(null);
+    const amount = Number(settledAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError("Enter a settlement amount greater than zero.");
+      return;
+    }
+    if (runningReceivableBalance <= 0) {
+      setError(
+        "Open receivable balance is currently 0. Use the Weekly Supplier Payment Ledger above to record outgoing payments to suppliers.",
+      );
+      return;
+    }
+    if (amount > runningReceivableBalance) {
+      setError(
+        `Settlement amount cannot exceed open receivable balance (${formatCurrency(runningReceivableBalance, currency)}).`,
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const amount = Number(settledAmount);
       const idempotencyKey =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
@@ -143,6 +165,7 @@ export function LedgerSettlementPanel({
         suppliers={suppliers}
         weeklyCycles={weeklyCycles}
         supplierPayments={supplierPayments}
+        preselectedSupplier={preselectedSupplier}
         onOverviewUpdate={onOverviewUpdate}
       />
 
@@ -213,12 +236,11 @@ export function LedgerSettlementPanel({
                 <input
                   type="number"
                   min={0.01}
-                  max={runningReceivableBalance || undefined}
                   step="0.01"
                   required
-                  disabled={runningReceivableBalance <= 0}
                   value={settledAmount}
                   onChange={(e) => setSettledAmount(e.target.value)}
+                  placeholder="e.g. 15000"
                   className="neu-input tabular-nums min-h-[44px] w-full rounded-xl px-3.5 text-base sm:h-10 sm:min-h-[40px] sm:px-3 sm:text-sm"
                 />
               </div>
@@ -300,7 +322,7 @@ export function LedgerSettlementPanel({
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
               <button
                 type="submit"
-                disabled={submitting || runningReceivableBalance <= 0}
+                disabled={submitting}
                 className="neu-btn-primary min-h-[44px] w-full rounded-xl px-4 text-sm font-medium sm:h-10 sm:min-h-[40px] sm:flex-1 sm:text-xs"
               >
                 {submitting ? "Posting Settlement..." : "Post Weekly Settlement"}
@@ -597,6 +619,9 @@ export function LedgerSettlementPanel({
                   <th className="whitespace-nowrap px-4 py-2.5 text-right">
                     Updated balance
                   </th>
+                  <th className="whitespace-nowrap px-4 py-2.5 text-right">
+                    Action
+                  </th>
                 </tr>
               </thead>
               <tbody className="glass-tbody">
@@ -618,6 +643,21 @@ export function LedgerSettlementPanel({
                     </td>
                     <td className="tabular-nums whitespace-nowrap px-4 py-2.5 text-right font-semibold text-accent">
                       {formatCurrency(sup.runningBalance, currency)}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreselectedSupplier({
+                            id: sup.id,
+                            name: sup.supplierName,
+                            nonce: Date.now(),
+                          })
+                        }
+                        className="neu-btn inline-flex min-h-[32px] items-center rounded-lg px-2.5 py-1 text-[11px] font-medium text-accent"
+                      >
+                        Pay Supplier
+                      </button>
                     </td>
                   </tr>
                 ))}

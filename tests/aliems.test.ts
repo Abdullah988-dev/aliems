@@ -1746,4 +1746,176 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       }).ok,
     ).toBe(false);
   });
+
+  it("enforces mandatory customer bill math verification and synchronizes linked supplier balance deductions & cash flow carry-forward", async () => {
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    const shopA = await db.registerTenant({
+      businessName: "Sync Electronics",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Bilal",
+      email: `sync_a_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+    const shopB = await db.registerTenant({
+      businessName: "Foreign Store",
+      businessType: "appliances",
+      currency: "PKR",
+      fullName: "Foreign",
+      email: `sync_b_${Date.now()}@aliems.test`,
+      passwordHash: hashPassword("Secret!2026"),
+      includeStarterStock: false,
+    });
+
+    let ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    const catId = ovA!.categories[0].id;
+    const sku1 = await db.createInventoryItem({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      categoryId: catId,
+      sku: "RYL-ACDC-1",
+      name: "Royal AC/DC Ceiling Fan",
+      brand: "Royal",
+      unitCostPrice: 7000,
+      targetSalePrice: 10500, // Deliberately different from handwritten bill price
+      qtyOnHand: 10,
+      reorderLevel: 2,
+    });
+
+    // 1. Multi-row bill verification: exact Qty x Unit Price & mismatch detection without auto-filling catalog prices
+    const scannedMismatch = normalizeScannedSaleBillPayload({
+      raw: {
+        customerName: "Faisal Trader",
+        invoiceNumber: "B-901",
+        billDate: "2026-12-01",
+        grandTotal: 25000, // Printed total disagrees with 2*9500 + 1*0 = 19000
+        items: [
+          {
+            matchedItemId: sku1.item.id,
+            rawItemName: "Royal Fan AC/DC",
+            quantity: 2,
+            saleUnitPrice: 9500,
+            lineTotal: 19500, // OCR line total disagrees with 2*9500=19000
+            confidence: "medium",
+          },
+          {
+            matchedItemId: sku1.item.id,
+            rawItemName: "Stabilizer Illegible Rate",
+            quantity: 1,
+            saleUnitPrice: 0, // Zero price must remain 0 (never guess targetSalePrice 10500)
+            lineTotal: 0,
+            confidence: "low",
+          },
+        ],
+      },
+      items: [sku1.item],
+      categories: ovA!.categories,
+    });
+
+    expect(scannedMismatch.items).toHaveLength(2);
+    expect(scannedMismatch.items[0].lineTotal).toBe(19000);
+    expect(scannedMismatch.items[0].ocrLineTotal).toBe(19500);
+    expect(scannedMismatch.items[0].mathMismatch).toBe(true);
+    expect(scannedMismatch.items[1].saleUnitPrice).toBe(0);
+    expect(scannedMismatch.grandTotal).toBe(19000);
+    expect(scannedMismatch.ocrGrandTotal).toBe(25000);
+    expect(scannedMismatch.hasMathMismatch).toBe(true);
+    expect(scannedMismatch.mathWarnings!.length).toBeGreaterThanOrEqual(2);
+
+    // 2. Linked Supplier Balance Synchronization
+    const supA = await db.upsertSupplierBalance({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      supplierName: "PakFan Distributors",
+      oldBalance: 40000,
+      currentBillAmount: 60000,
+      billDate: "2026-12-01",
+      notes: "Opening + Bill #1",
+    });
+    expect(supA.supplier.runningBalance).toBe(100000);
+
+    const supForeign = await db.upsertSupplierBalance({
+      tenantId: shopB.tenant.id,
+      userId: shopB.user.id,
+      supplierName: "ShopB Supplier",
+      oldBalance: 1000,
+      currentBillAmount: 2000,
+    });
+
+    // Cross-tenant supplierId link must be rejected
+    await expect(
+      db.createSupplierPayment({
+        tenantId: shopA.tenant.id,
+        userId: shopA.user.id,
+        supplierId: supForeign.supplier.id,
+        partyName: "ShopB Supplier",
+        amount: 5000,
+        paymentDate: "2026-12-01",
+        paymentMode: "Cash",
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    // Linked outgoing payment subtracts Amount Sent from supplier's Updated Balance
+    const pay1 = await db.createSupplierPayment({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      supplierId: supA.supplier.id,
+      partyName: "PakFan Distributors",
+      amount: 35000,
+      paymentDate: "2026-12-01",
+      paymentMode: "Bank / Online",
+      notes: "Meezan IBFT #778",
+    });
+
+    expect(pay1.supplierId).toBe(supA.supplier.id);
+    expect(pay1.balanceBefore).toBe(100000);
+    expect(pay1.balanceAfter).toBe(65000);
+
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    const updatedSup = ovA!.suppliers.find((s) => s.id === supA.supplier.id);
+    expect(updatedSup?.runningBalance).toBe(65000);
+    expect(ovA!.metrics.totalSupplierPayable).toBe(65000);
+
+    // Next bill carries forward 65,000 remaining balance + 15,000 new bill = 80,000
+    await db.upsertSupplierBalance({
+      tenantId: shopA.tenant.id,
+      userId: shopA.user.id,
+      supplierName: "PakFan Distributors",
+      oldBalance: updatedSup!.runningBalance,
+      currentBillAmount: 15000,
+      billDate: "2026-12-01",
+      notes: "Bill #2",
+    });
+
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.suppliers.find((s) => s.id === supA.supplier.id)?.runningBalance).toBe(
+      80000,
+    );
+
+    // Cash Flow PDF report includes outgoing supplier payments and matches exact carry-forward balance
+    const cashFlowSynced = buildWeeklyCashFlowReport({
+      tenant: ovA!.tenant,
+      suppliers: ovA!.suppliers,
+      items: ovA!.items,
+      ledger: ovA!.ledger,
+      settlements: ovA!.settlements,
+      supplierPayments: ovA!.supplierPayments,
+      supplierSelector: supA.supplier.id,
+      periodType: "weekly",
+      startDate: "2026-11-30",
+      endDate: "2026-12-06",
+    });
+    expect(cashFlowSynced.totalAmountPaid).toBe(35000);
+    expect(cashFlowSynced.finalRemainingBalance).toBe(80000);
+
+    // Deleting the linked payment cleanly restores +35,000 back onto supplier's Updated Balance
+    await db.deleteSupplierPayment(shopA.tenant.id, pay1.id);
+    ovA = await db.getTenantOverview(shopA.tenant.id, shopA.user.id);
+    expect(ovA!.suppliers.find((s) => s.id === supA.supplier.id)?.runningBalance).toBe(
+      115000,
+    );
+  });
 });

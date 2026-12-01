@@ -64,6 +64,8 @@ export function CustomerSaleBillModal({
   const [invoiceNumber, setInvoiceNumber] = useState("");
   const [billDate, setBillDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [amountPaid, setAmountPaid] = useState("");
+  const [amountPaidTouched, setAmountPaidTouched] = useState(false);
+  const [ocrGrandTotal, setOcrGrandTotal] = useState<number | null>(null);
   const [notes, setNotes] = useState("");
   const [rows, setRows] = useState<ScannedSaleBillItem[]>([]);
 
@@ -119,6 +121,9 @@ export function CustomerSaleBillModal({
     setHasExtracted(false);
     setRows([]);
     setScannedModel(null);
+    setOcrGrandTotal(null);
+    setAmountPaid("");
+    setAmountPaidTouched(false);
     setError(null);
   }
 
@@ -149,7 +154,11 @@ export function CustomerSaleBillModal({
       setCustomerPhone(payload.customerPhone || "");
       setInvoiceNumber(payload.invoiceNumber || "");
       setBillDate(payload.billDate || new Date().toISOString().slice(0, 10));
+      setOcrGrandTotal(
+        typeof payload.ocrGrandTotal === "number" ? payload.ocrGrandTotal : null,
+      );
       setAmountPaid(String(payload.amountPaid ?? payload.grandTotal ?? 0));
+      setAmountPaidTouched(false);
       setNotes(payload.notes || "");
       setRows(payload.items || []);
       setHasExtracted(true);
@@ -166,8 +175,8 @@ export function CustomerSaleBillModal({
     id: string,
     patch: Partial<Pick<ScannedSaleBillItem, "matchedItemId" | "quantity" | "saleUnitPrice" | "rawItemName">>,
   ) {
-    setRows((prev) =>
-      prev.map((row) => {
+    setRows((prev) => {
+      const next = prev.map((row) => {
         if (row.id !== id) return row;
         const nextQty =
           patch.quantity !== undefined
@@ -177,24 +186,37 @@ export function CustomerSaleBillModal({
           patch.saleUnitPrice !== undefined
             ? Math.max(0, Number(patch.saleUnitPrice) || 0)
             : row.saleUnitPrice;
+        const nextLineTotal = roundMoney(nextQty * nextPrice);
+        const nextMatchedId =
+          patch.matchedItemId !== undefined ? patch.matchedItemId : row.matchedItemId;
         return {
           ...row,
           ...patch,
           quantity: nextQty,
           saleUnitPrice: roundMoney(nextPrice),
-          lineTotal: roundMoney(nextQty * nextPrice),
+          lineTotal: nextLineTotal,
+          mathMismatch:
+            nextPrice <= 0 ||
+            (row.ocrLineTotal !== undefined &&
+              Math.abs(nextLineTotal - row.ocrLineTotal) >= 0.01),
+          confidence:
+            patch.matchedItemId !== undefined && nextMatchedId
+              ? "high"
+              : row.confidence,
         };
-      }),
-    );
+      });
+      if (!amountPaidTouched) {
+        const nextSum = roundMoney(
+          next.reduce((sum, r) => sum + roundMoney(r.quantity * r.saleUnitPrice), 0),
+        );
+        setAmountPaid(String(nextSum));
+      }
+      return next;
+    });
   }
 
   function handleAddEmptyRow() {
     const firstAvailable = activeItems.find((i) => i.qtyOnHand > 0) ?? activeItems[0];
-    const defaultPrice =
-      firstAvailable?.targetSalePrice !== null &&
-      firstAvailable?.targetSalePrice !== undefined
-        ? firstAvailable.targetSalePrice
-        : 0;
     setRows((prev) => [
       ...prev,
       {
@@ -204,64 +226,125 @@ export function CustomerSaleBillModal({
         brandOrName: firstAvailable?.brand || "",
         modelOrType: firstAvailable?.sku || "",
         quantity: 1,
-        saleUnitPrice: defaultPrice,
-        lineTotal: defaultPrice,
+        saleUnitPrice: 0,
+        lineTotal: 0,
         confidence: "high",
       },
     ]);
   }
 
   function handleRemoveRow(id: string) {
-    setRows((prev) => prev.filter((r) => r.id !== id));
+    setRows((prev) => {
+      const next = prev.filter((r) => r.id !== id);
+      if (!amountPaidTouched) {
+        const nextSum = roundMoney(
+          next.reduce((sum, r) => sum + roundMoney(r.quantity * r.saleUnitPrice), 0),
+        );
+        setAmountPaid(String(nextSum));
+      }
+      return next;
+    });
   }
 
   const summary = useMemo(() => {
     const requestedTotals = new Map<string, number>();
     let totalBill = 0;
     let totalCost = 0;
-    let hasValidationIssue = rows.length === 0;
+    let unmatchedCount = 0;
+    let zeroPriceCount = 0;
+    let rowMismatchCount = 0;
+    const liveWarnings: string[] = [];
 
-    for (const row of rows) {
-      totalBill = roundMoney(totalBill + roundMoney(row.quantity * row.saleUnitPrice));
+    rows.forEach((row, idx) => {
+      const lineTotal = roundMoney(row.quantity * row.saleUnitPrice);
+      totalBill = roundMoney(totalBill + lineTotal);
+
+      if (row.saleUnitPrice <= 0) {
+        zeroPriceCount += 1;
+        liveWarnings.push(
+          `Row ${idx + 1} (${row.rawItemName || "Item"}): Unit price is ${formatCurrency(0, currency)} — enter exact bill rate.`,
+        );
+      } else if (
+        row.ocrLineTotal !== undefined &&
+        Math.abs(lineTotal - row.ocrLineTotal) >= 0.01
+      ) {
+        rowMismatchCount += 1;
+        liveWarnings.push(
+          `Row ${idx + 1} (${row.rawItemName || "Item"}): Qty × Price = ${formatCurrency(lineTotal, currency)}, bill printed ${formatCurrency(row.ocrLineTotal, currency)}.`,
+        );
+      }
+
       if (!row.matchedItemId || row.quantity <= 0) {
-        hasValidationIssue = true;
-        continue;
+        unmatchedCount += 1;
+        return;
       }
       const matched = itemMap.get(row.matchedItemId);
       if (!matched) {
-        hasValidationIssue = true;
-        continue;
+        unmatchedCount += 1;
+        return;
       }
       totalCost = roundMoney(totalCost + roundMoney(row.quantity * matched.unitCostPrice));
       requestedTotals.set(
         matched.id,
         (requestedTotals.get(matched.id) ?? 0) + row.quantity,
       );
-    }
+    });
 
     const overStockIds = new Set<string>();
+    const overStockNames: string[] = [];
     for (const [itemId, totalQty] of requestedTotals.entries()) {
       const item = itemMap.get(itemId);
       if (!item || totalQty > item.qtyOnHand) {
         overStockIds.add(itemId);
-        hasValidationIssue = true;
+        if (item) {
+          overStockNames.push(`${item.sku} (need ${totalQty}, have ${item.qtyOnHand})`);
+        }
       }
     }
+
+    const grandMismatch =
+      ocrGrandTotal !== null &&
+      ocrGrandTotal > 0 &&
+      Math.abs(totalBill - ocrGrandTotal) >= 0.01;
+    if (grandMismatch && ocrGrandTotal !== null) {
+      liveWarnings.push(
+        `Printed bill total (${formatCurrency(ocrGrandTotal, currency)}) differs from itemized sum (${formatCurrency(totalBill, currency)}).`,
+      );
+    }
+
+    const hasValidationIssue =
+      rows.length === 0 || unmatchedCount > 0 || overStockIds.size > 0;
 
     return {
       totalBill,
       totalEstimatedProfit: roundMoney(totalBill - totalCost),
       overStockIds,
+      overStockNames,
+      unmatchedCount,
+      zeroPriceCount,
+      rowMismatchCount,
+      grandMismatch,
+      liveWarnings,
       hasValidationIssue,
     };
-  }, [rows, itemMap]);
+  }, [rows, itemMap, ocrGrandTotal, currency]);
 
   async function handleCommitAllSales(e: React.FormEvent) {
     e.preventDefault();
     if (committing) return;
-    if (summary.hasValidationIssue) {
+    if (rows.length === 0) {
+      setError("Add at least one sold item row before confirming the bill.");
+      return;
+    }
+    if (summary.unmatchedCount > 0) {
       setError(
-        "Ensure every row is matched to an active SKU and requested quantities do not exceed available stock.",
+        `${summary.unmatchedCount} row(s) are not matched to an active inventory SKU. Select the matching SKU in each row before confirming.`,
+      );
+      return;
+    }
+    if (summary.overStockNames.length > 0) {
+      setError(
+        `Insufficient stock for: ${summary.overStockNames.join(", ")}. Adjust quantity before confirming.`,
       );
       return;
     }
@@ -592,200 +675,430 @@ export function CustomerSaleBillModal({
                 </div>
               </div>
 
-              {/* Editable Extracted Items Table */}
+              {/* Editable Extracted Items Table (Desktop) & Mobile Item Cards */}
               <div className="glass-card overflow-hidden rounded-xl">
-                <div className="table-scroll-container">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="glass-thead text-[11px] font-medium text-ink-secondary">
-                        <th className="min-w-[160px] px-3 py-2.5">Bill Line / Confidence</th>
-                        <th className="min-w-[230px] px-3 py-2.5">Matched Inventory SKU</th>
-                        <th className="w-24 px-3 py-2.5">Sold Qty</th>
-                        <th className="w-32 px-3 py-2.5">Unit Price ({currency})</th>
-                        <th className="whitespace-nowrap px-3 py-2.5 text-right">Stock</th>
-                        <th className="whitespace-nowrap px-3 py-2.5 text-right">Total &amp; Est. Profit</th>
-                        <th className="w-12 px-2 py-2.5 text-center">Del</th>
-                      </tr>
-                    </thead>
-                    <tbody className="glass-tbody">
-                      {rows.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={7}
-                            className="px-4 py-6 text-center text-xs text-ink-muted"
-                          >
-                            No items in bill review. Click &ldquo;Add Row&rdquo; to add a SKU manually.
-                          </td>
+                <div className="hidden md:block">
+                  <div className="table-scroll-container">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="glass-thead text-[11px] font-medium text-ink-secondary">
+                          <th className="min-w-[160px] px-3 py-2.5">Bill Line / Confidence</th>
+                          <th className="min-w-[230px] px-3 py-2.5">Matched Inventory SKU</th>
+                          <th className="w-24 px-3 py-2.5">Sold Qty</th>
+                          <th className="w-32 px-3 py-2.5">Unit Price ({currency})</th>
+                          <th className="whitespace-nowrap px-3 py-2.5 text-right">Stock</th>
+                          <th className="whitespace-nowrap px-3 py-2.5 text-right">Qty × Price &amp; Profit</th>
+                          <th className="w-12 px-2 py-2.5 text-center">Del</th>
                         </tr>
-                      ) : (
-                        rows.map((row) => {
-                          const matched = row.matchedItemId
-                            ? itemMap.get(row.matchedItemId) ?? null
-                            : null;
-                          const availQty = matched?.qtyOnHand ?? 0;
-                          const overStock =
-                            !matched ||
-                            availQty < row.quantity ||
-                            (matched && summary.overStockIds.has(matched.id));
-                          const lineTotal = roundMoney(row.quantity * row.saleUnitPrice);
-                          const lineProfit = matched
-                            ? roundMoney(lineTotal - row.quantity * matched.unitCostPrice)
-                            : 0;
+                      </thead>
+                      <tbody className="glass-tbody">
+                        {rows.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={7}
+                              className="px-4 py-6 text-center text-xs text-ink-muted"
+                            >
+                              No items in bill review. Click &ldquo;Add Row&rdquo; to add a SKU manually.
+                            </td>
+                          </tr>
+                        ) : (
+                          rows.map((row) => {
+                            const matched = row.matchedItemId
+                              ? itemMap.get(row.matchedItemId) ?? null
+                              : null;
+                            const availQty = matched?.qtyOnHand ?? 0;
+                            const overStock =
+                              !matched ||
+                              availQty < row.quantity ||
+                              (matched && summary.overStockIds.has(matched.id));
+                            const lineTotal = roundMoney(row.quantity * row.saleUnitPrice);
+                            const lineProfit = matched
+                              ? roundMoney(lineTotal - row.quantity * matched.unitCostPrice)
+                              : 0;
+                            const rowHasDiscrepancy =
+                              row.saleUnitPrice <= 0 ||
+                              (row.ocrLineTotal !== undefined &&
+                                Math.abs(lineTotal - row.ocrLineTotal) >= 0.01);
 
-                          return (
-                            <tr key={row.id} className="align-top">
-                              <td className="px-3 py-2.5">
-                                <input
-                                  type="text"
-                                  value={row.rawItemName}
-                                  onChange={(e) =>
-                                    updateRow(row.id, { rawItemName: e.target.value })
-                                  }
-                                  className="neu-input min-h-[36px] w-full rounded-lg px-2.5 text-xs"
-                                />
-                                <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                                  <span
-                                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[row.confidence]}`}
-                                  >
-                                    {row.confidence}
-                                  </span>
-                                  {row.modelOrType ? (
-                                    <span className="text-[10px] text-ink-muted">
-                                      {row.modelOrType}
+                            return (
+                              <tr key={row.id} className="align-top">
+                                <td className="px-3 py-2.5">
+                                  <input
+                                    type="text"
+                                    value={row.rawItemName}
+                                    onChange={(e) =>
+                                      updateRow(row.id, { rawItemName: e.target.value })
+                                    }
+                                    className="neu-input min-h-[36px] w-full rounded-lg px-2.5 text-xs"
+                                  />
+                                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[row.confidence]}`}
+                                    >
+                                      {row.confidence}
                                     </span>
-                                  ) : null}
-                                </div>
-                              </td>
-
-                              <td className="px-3 py-2.5">
-                                <select
-                                  value={row.matchedItemId || ""}
-                                  onChange={(e) =>
-                                    updateRow(row.id, {
-                                      matchedItemId: e.target.value || null,
-                                    })
-                                  }
-                                  className="neu-input min-h-[36px] w-full rounded-lg px-2 text-xs"
-                                >
-                                  <option value="">-- Select matching SKU --</option>
-                                  {activeItems.map((it) => {
-                                    const catName =
-                                      categoryMap.get(it.categoryId) || "Stock";
-                                    return (
-                                      <option key={it.id} value={it.id}>
-                                        [{it.sku}] {it.brand ? `${it.brand} ` : ""}
-                                        {it.name} · {catName} ({it.qtyOnHand} left)
-                                      </option>
-                                    );
-                                  })}
-                                </select>
-                                {!matched ? (
-                                  <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-danger">
-                                    <AlertTriangle className="h-3 w-3 shrink-0" />
-                                    Unmatched SKU — select item
+                                    {row.modelOrType ? (
+                                      <span className="text-[10px] text-ink-muted">
+                                        {row.modelOrType}
+                                      </span>
+                                    ) : null}
                                   </div>
-                                ) : null}
-                              </td>
+                                </td>
 
-                              <td className="px-3 py-2.5">
-                                <input
-                                  type="number"
-                                  min={1}
-                                  step={1}
-                                  value={row.quantity}
-                                  onChange={(e) =>
-                                    updateRow(row.id, {
-                                      quantity: Number(e.target.value),
-                                    })
-                                  }
-                                  className="neu-input tabular-nums min-h-[36px] w-20 rounded-lg px-2 text-xs"
-                                />
-                              </td>
+                                <td className="px-3 py-2.5">
+                                  <select
+                                    value={row.matchedItemId || ""}
+                                    onChange={(e) =>
+                                      updateRow(row.id, {
+                                        matchedItemId: e.target.value || null,
+                                      })
+                                    }
+                                    className="neu-input min-h-[36px] w-full rounded-lg px-2 text-xs"
+                                  >
+                                    <option value="">-- Select matching SKU --</option>
+                                    {activeItems.map((it) => {
+                                      const catName =
+                                        categoryMap.get(it.categoryId) || "Stock";
+                                      return (
+                                        <option key={it.id} value={it.id}>
+                                          [{it.sku}] {it.brand ? `${it.brand} ` : ""}
+                                          {it.name} · {catName} ({it.qtyOnHand} left)
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                  {!matched ? (
+                                    <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-danger">
+                                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                                      Unmatched SKU — select item
+                                    </div>
+                                  ) : null}
+                                </td>
 
-                              <td className="px-3 py-2.5">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  step="any"
-                                  value={row.saleUnitPrice}
-                                  onChange={(e) =>
-                                    updateRow(row.id, {
-                                      saleUnitPrice: Number(e.target.value),
-                                    })
-                                  }
-                                  className="neu-input tabular-nums min-h-[36px] w-28 rounded-lg px-2 text-xs"
-                                />
-                              </td>
+                                <td className="px-3 py-2.5">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    step={1}
+                                    value={row.quantity}
+                                    onChange={(e) =>
+                                      updateRow(row.id, {
+                                        quantity: Number(e.target.value),
+                                      })
+                                    }
+                                    className="neu-input tabular-nums min-h-[36px] w-20 rounded-lg px-2 text-xs"
+                                  />
+                                </td>
 
-                              <td className="tabular-nums whitespace-nowrap px-3 py-2.5 text-right">
-                                {matched ? (
-                                  <span
-                                    className={`inline-flex items-center gap-1 font-semibold ${
-                                      overStock ? "text-danger" : "text-ink"
+                                <td className="px-3 py-2.5">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="any"
+                                    value={row.saleUnitPrice}
+                                    onChange={(e) =>
+                                      updateRow(row.id, {
+                                        saleUnitPrice: Number(e.target.value),
+                                      })
+                                    }
+                                    className={`neu-input tabular-nums min-h-[36px] w-28 rounded-lg px-2 text-xs ${
+                                      row.saleUnitPrice <= 0 ? "ring-1 ring-amber-400" : ""
+                                    }`}
+                                  />
+                                  {row.ocrLineTotal !== undefined &&
+                                  Math.abs(lineTotal - row.ocrLineTotal) >= 0.01 ? (
+                                    <div className="mt-1 text-[10px] font-medium text-warning">
+                                      Bill printed: {formatCurrency(row.ocrLineTotal, currency)}
+                                    </div>
+                                  ) : null}
+                                </td>
+
+                                <td className="tabular-nums whitespace-nowrap px-3 py-2.5 text-right">
+                                  {matched ? (
+                                    <span
+                                      className={`inline-flex items-center gap-1 font-semibold ${
+                                        overStock ? "text-danger" : "text-ink"
+                                      }`}
+                                    >
+                                      {overStock ? (
+                                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                                      ) : null}
+                                      {availQty} pcs
+                                    </span>
+                                  ) : (
+                                    <span className="text-ink-muted">—</span>
+                                  )}
+                                </td>
+
+                                <td className="tabular-nums whitespace-nowrap px-3 py-2.5 text-right">
+                                  <div
+                                    className={`font-semibold ${
+                                      rowHasDiscrepancy ? "text-warning" : "text-ink"
                                     }`}
                                   >
-                                    {overStock ? (
-                                      <AlertTriangle className="h-3 w-3 shrink-0" />
-                                    ) : null}
-                                    {availQty} pcs
-                                  </span>
-                                ) : (
-                                  <span className="text-ink-muted">—</span>
-                                )}
-                              </td>
+                                    {formatCurrency(lineTotal, currency)}
+                                  </div>
+                                  <div
+                                    className={`text-[11px] font-medium ${
+                                      lineProfit >= 0 ? "text-success" : "text-danger"
+                                    }`}
+                                  >
+                                    {matched
+                                      ? formatSignedCurrency(lineProfit, currency)
+                                      : "—"}
+                                  </div>
+                                </td>
 
-                              <td className="tabular-nums whitespace-nowrap px-3 py-2.5 text-right">
-                                <div className="font-semibold text-ink">
-                                  {formatCurrency(lineTotal, currency)}
-                                </div>
-                                <div
-                                  className={`text-[11px] font-medium ${
+                                <td className="px-2 py-2.5 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveRow(row.id)}
+                                    aria-label="Remove row"
+                                    className="neu-btn-danger inline-flex h-9 w-9 items-center justify-center rounded-lg"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Mobile Editable Itemized Review Cards (< md) */}
+                <div className="space-y-3 p-3 md:hidden">
+                  {rows.length === 0 ? (
+                    <div className="py-5 text-center text-xs text-ink-muted">
+                      No items in bill review. Tap &ldquo;Add Row&rdquo; to add a SKU manually.
+                    </div>
+                  ) : (
+                    rows.map((row, idx) => {
+                      const matched = row.matchedItemId
+                        ? itemMap.get(row.matchedItemId) ?? null
+                        : null;
+                      const availQty = matched?.qtyOnHand ?? 0;
+                      const overStock =
+                        !matched ||
+                        availQty < row.quantity ||
+                        (matched && summary.overStockIds.has(matched.id));
+                      const lineTotal = roundMoney(row.quantity * row.saleUnitPrice);
+                      const lineProfit = matched
+                        ? roundMoney(lineTotal - row.quantity * matched.unitCostPrice)
+                        : 0;
+
+                      return (
+                        <div
+                          key={row.id}
+                          className="glass-subpanel space-y-2.5 rounded-xl p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] font-semibold text-ink-muted">
+                                #{idx + 1}
+                              </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[row.confidence]}`}
+                              >
+                                {row.confidence}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveRow(row.id)}
+                              aria-label="Remove item row"
+                              className="neu-btn-danger inline-flex h-8 w-8 items-center justify-center rounded-lg"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          <div>
+                            <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                              Printed Item Name
+                            </label>
+                            <input
+                              type="text"
+                              value={row.rawItemName}
+                              onChange={(e) =>
+                                updateRow(row.id, { rawItemName: e.target.value })
+                              }
+                              className="neu-input min-h-[38px] w-full rounded-lg px-2.5 text-xs"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                              Matched Inventory SKU
+                            </label>
+                            <select
+                              value={row.matchedItemId || ""}
+                              onChange={(e) =>
+                                updateRow(row.id, {
+                                  matchedItemId: e.target.value || null,
+                                })
+                              }
+                              className="neu-input min-h-[38px] w-full rounded-lg px-2 text-xs"
+                            >
+                              <option value="">-- Select matching SKU --</option>
+                              {activeItems.map((it) => {
+                                const catName =
+                                  categoryMap.get(it.categoryId) || "Stock";
+                                return (
+                                  <option key={it.id} value={it.id}>
+                                    [{it.sku}] {it.brand ? `${it.brand} ` : ""}
+                                    {it.name} · {catName} ({it.qtyOnHand} left)
+                                  </option>
+                                );
+                              })}
+                            </select>
+                            {!matched ? (
+                              <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-danger">
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                Select matching SKU
+                              </div>
+                            ) : null}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                                Sold Qty
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                step={1}
+                                value={row.quantity}
+                                onChange={(e) =>
+                                  updateRow(row.id, {
+                                    quantity: Number(e.target.value),
+                                  })
+                                }
+                                className="neu-input tabular-nums min-h-[38px] w-full rounded-lg px-2.5 text-xs"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                                Unit Price ({currency})
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                value={row.saleUnitPrice}
+                                onChange={(e) =>
+                                  updateRow(row.id, {
+                                    saleUnitPrice: Number(e.target.value),
+                                  })
+                                }
+                                className="neu-input tabular-nums min-h-[38px] w-full rounded-lg px-2.5 text-xs"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2">
+                            <div className="text-[11px]">
+                              Stock:{" "}
+                              <span
+                                className={`font-semibold ${
+                                  overStock ? "text-danger" : "text-ink"
+                                }`}
+                              >
+                                {matched ? `${availQty} pcs` : "Unmatched"}
+                              </span>
+                            </div>
+                            <div className="tabular-nums text-right">
+                              <span className="font-semibold text-ink">
+                                {formatCurrency(lineTotal, currency)}
+                              </span>
+                              {matched ? (
+                                <span
+                                  className={`ml-2 text-[11px] font-medium ${
                                     lineProfit >= 0 ? "text-success" : "text-danger"
                                   }`}
                                 >
-                                  {matched
-                                    ? formatSignedCurrency(lineProfit, currency)
-                                    : "—"}
-                                </div>
-                              </td>
-
-                              <td className="px-2 py-2.5 text-center">
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveRow(row.id)}
-                                  aria-label="Remove row"
-                                  className="neu-btn-danger inline-flex h-9 w-9 items-center justify-center rounded-lg"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
+                                  ({formatSignedCurrency(lineProfit, currency)})
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
+
+              {/* Mandatory Mathematical Verification Readout */}
+              {rows.length > 0 && (
+                summary.liveWarnings.length > 0 ? (
+                  <div className="glass-subpanel space-y-1.5 rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-xs">
+                    <div className="flex items-center gap-2 font-semibold text-warning">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>Mathematical Verification Check</span>
+                    </div>
+                    <ul className="list-disc space-y-0.5 pl-5 text-[11px] text-ink-secondary">
+                      {summary.liveWarnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : (
+                  <div className="alert-success flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-xs font-medium">
+                    <span className="flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>
+                        Math Verified: {rows.length} itemized row(s) recalculated (Qty × Unit Price)
+                        {ocrGrandTotal !== null && ocrGrandTotal > 0
+                          ? ` — matches printed total ${formatCurrency(ocrGrandTotal, currency)}`
+                          : ""}
+                      </span>
+                    </span>
+                  </div>
+                )
+              )}
 
               {/* Totals Summary Strip */}
               <div className="glass-subpanel grid grid-cols-1 gap-3 rounded-xl p-4 text-xs sm:grid-cols-3">
                 <div>
-                  <div className="text-[11px] text-ink-muted">Total Bill Amount</div>
+                  <div className="text-[11px] text-ink-muted">
+                    Calculated Bill Total (Sum of Rows)
+                  </div>
                   <div className="tabular-nums mt-0.5 text-base font-semibold text-ink">
                     {formatCurrency(summary.totalBill, currency)}
                   </div>
+                  {ocrGrandTotal !== null && ocrGrandTotal > 0 && summary.grandMismatch ? (
+                    <div className="mt-0.5 text-[11px] text-warning">
+                      Printed on bill: {formatCurrency(ocrGrandTotal, currency)}
+                    </div>
+                  ) : null}
                 </div>
                 <div>
-                  <div className="text-[11px] text-ink-muted">
-                    Amount Paid (on Receipt)
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+                    <span>Amount Paid (on Receipt)</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAmountPaid(String(summary.totalBill));
+                        setAmountPaidTouched(false);
+                      }}
+                      className="text-[11px] font-medium text-accent hover:underline"
+                    >
+                      Match Total
+                    </button>
                   </div>
                   <input
                     type="number"
                     min={0}
                     step="any"
                     value={amountPaid}
-                    onChange={(e) => setAmountPaid(e.target.value)}
+                    onChange={(e) => {
+                      setAmountPaid(e.target.value);
+                      setAmountPaidTouched(true);
+                    }}
                     className="neu-input tabular-nums mt-1 min-h-[36px] w-full rounded-lg px-2.5 text-xs sm:max-w-[160px]"
                   />
                 </div>
@@ -816,7 +1129,7 @@ export function CustomerSaleBillModal({
                 </button>
                 <button
                   type="submit"
-                  disabled={committing || summary.hasValidationIssue}
+                  disabled={committing || rows.length === 0}
                   className="neu-btn-primary inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-5 text-sm font-semibold disabled:opacity-50 sm:h-10 sm:min-h-[40px] sm:w-auto sm:text-xs"
                 >
                   {committing ? (

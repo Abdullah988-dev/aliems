@@ -43,6 +43,7 @@ export async function POST(request: NextRequest) {
       items: overview.items,
       ledger: overview.ledger,
       settlements: overview.settlements,
+      supplierPayments: overview.supplierPayments,
       supplierSelector: data.supplier,
       periodType: data.periodType,
       startDate: data.startDate,

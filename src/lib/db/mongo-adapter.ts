@@ -1320,9 +1320,9 @@ export class MongoAdapter implements DatabaseAdapter {
       inventoryCostBalanceAfter: inventoryAssetValue,
       receivableBalanceAfter: runningReceivableBalance,
       reference: `SUP-${Date.now().toString().slice(-5)}`,
-      notes:
-        input.notes?.trim() ||
-        `Supplier balance updated (Old: ${oldBalance} + Bill: ${currentBillAmount} = ${runningBalance})`,
+      notes: input.notes?.trim()
+        ? `${input.notes.trim()} (Old: ${oldBalance} + Bill: ${currentBillAmount} = Updated: ${runningBalance})`
+        : `Supplier balance updated (Old: ${oldBalance} + Bill: ${currentBillAmount} = ${runningBalance})`,
       billDate,
       createdByUserId: input.userId,
       createdAt: nowIso,
@@ -1685,8 +1685,8 @@ export class MongoAdapter implements DatabaseAdapter {
     input: CreateSupplierPaymentInput,
   ): Promise<SupplierPaymentEntry> {
     const db = await this.getDb();
-    const partyName = input.partyName.trim();
-    if (!partyName) {
+    const rawPartyName = input.partyName.trim();
+    if (!rawPartyName && !input.supplierId) {
       throw new Error("Supplier / Party name is required.");
     }
     const amount = roundMoney(input.amount);
@@ -1694,13 +1694,41 @@ export class MongoAdapter implements DatabaseAdapter {
       throw new Error("Payment amount must be greater than zero.");
     }
 
-    const activeCycle = await this.ensureActiveWeeklyCycleMongo(db, input.tenantId);
+    const cleanTenantId = String(input.tenantId);
+
+    // Resolve linked supplier strictly scoped to this tenant
+    let linkedSupplier: SupplierAccount | null = null;
+    if (input.supplierId) {
+      linkedSupplier = await db
+        .collection<SupplierAccount>("suppliers")
+        .findOne(
+          { tenantId: cleanTenantId, id: String(input.supplierId) },
+          { projection: { _id: 0 } },
+        );
+      if (!linkedSupplier) {
+        throw new Error("Selected supplier was not found in this workspace.");
+      }
+    } else if (rawPartyName) {
+      linkedSupplier = await db
+        .collection<SupplierAccount>("suppliers")
+        .findOne(
+          { tenantId: cleanTenantId, supplierNameLower: rawPartyName.toLowerCase() },
+          { projection: { _id: 0 } },
+        );
+    }
+
+    const partyName = linkedSupplier ? linkedSupplier.supplierName : rawPartyName;
+    if (!partyName) {
+      throw new Error("Supplier / Party name is required.");
+    }
+
+    const activeCycle = await this.ensureActiveWeeklyCycleMongo(db, cleanTenantId);
     let targetCycle = activeCycle;
     if (input.weekCycleId) {
       const requested = await db
         .collection<WeeklyCycle>("weekly_cycles")
         .findOne(
-          { tenantId: String(input.tenantId), id: String(input.weekCycleId) },
+          { tenantId: cleanTenantId, id: String(input.weekCycleId) },
           { projection: { _id: 0 } },
         );
       if (!requested) {
@@ -1715,9 +1743,35 @@ export class MongoAdapter implements DatabaseAdapter {
         ? input.paymentDate
         : nowIso.slice(0, 10);
 
+    let balanceBefore: number | undefined;
+    let balanceAfter: number | undefined;
+
+    if (linkedSupplier) {
+      balanceBefore = roundMoney(linkedSupplier.runningBalance);
+      balanceAfter = roundMoney(balanceBefore - amount);
+
+      await db.collection("suppliers").updateOne(
+        { tenantId: cleanTenantId, id: linkedSupplier.id },
+        {
+          $set: {
+            runningBalance: balanceAfter,
+            updatedAt: nowIso,
+          },
+        },
+      );
+    }
+
+    const entryId = newId("spay");
     const entry: SupplierPaymentEntry = {
-      id: newId("spay"),
-      tenantId: String(input.tenantId),
+      id: entryId,
+      tenantId: cleanTenantId,
+      ...(linkedSupplier
+        ? {
+            supplierId: linkedSupplier.id,
+            balanceBefore,
+            balanceAfter,
+          }
+        : {}),
       partyName,
       amount,
       paymentDate,
@@ -1730,16 +1784,73 @@ export class MongoAdapter implements DatabaseAdapter {
     };
 
     await db.collection("supplier_payments").insertOne({ ...entry });
+
+    if (linkedSupplier) {
+      const balances = await this.getTenantBalances(db, cleanTenantId);
+      const ledgerEntry: LedgerEntry = {
+        id: newId("led"),
+        tenantId: cleanTenantId,
+        type: "SUPPLIER_BALANCE",
+        partyName,
+        inventoryCostDelta: 0,
+        receivableDelta: 0,
+        inventoryCostBalanceAfter: balances.inventoryAssetValue,
+        receivableBalanceAfter: balances.runningReceivableBalance,
+        reference: `SPAY-${entryId.slice(-5).toUpperCase()}`,
+        notes: `Outgoing supplier payment (${entry.paymentMode}) of ${amount} to ${partyName} (Before: ${balanceBefore} → Remaining: ${balanceAfter})${entry.notes ? ` · ${entry.notes}` : ""}`,
+        billDate: paymentDate,
+        createdByUserId: String(input.userId),
+        createdAt: nowIso,
+      };
+      await db.collection("ledger").insertOne({ ...ledgerEntry });
+    }
+
     return entry;
   }
 
   async deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void> {
     const db = await this.getDb();
+    const cleanTenantId = String(tenantId);
+    const cleanPaymentId = String(paymentId);
+
+    const existing = await db
+      .collection<SupplierPaymentEntry>("supplier_payments")
+      .findOne(
+        { tenantId: cleanTenantId, id: cleanPaymentId },
+        { projection: { _id: 0 } },
+      );
+
+    if (!existing) {
+      throw new Error("Supplier payment record not found in this workspace.");
+    }
+
     const res = await db
       .collection("supplier_payments")
-      .deleteOne({ tenantId: String(tenantId), id: String(paymentId) });
+      .deleteOne({ tenantId: cleanTenantId, id: cleanPaymentId });
     if (res.deletedCount === 0) {
       throw new Error("Supplier payment record not found in this workspace.");
+    }
+
+    if (existing.supplierId) {
+      const linkedSupplier = await db
+        .collection<SupplierAccount>("suppliers")
+        .findOne(
+          { tenantId: cleanTenantId, id: existing.supplierId },
+          { projection: { _id: 0 } },
+        );
+      if (linkedSupplier) {
+        const nowIso = new Date().toISOString();
+        const restoredBalance = roundMoney(linkedSupplier.runningBalance + existing.amount);
+        await db.collection("suppliers").updateOne(
+          { tenantId: cleanTenantId, id: linkedSupplier.id },
+          {
+            $set: {
+              runningBalance: restoredBalance,
+              updatedAt: nowIso,
+            },
+          },
+        );
+      }
     }
   }
 
