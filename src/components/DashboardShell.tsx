@@ -897,6 +897,7 @@ export function DashboardShell({
 
         {activeTab === "inventory" && (
           <InventoryManager
+            shopName={tenant.businessName}
             currency={tenant.currency}
             skuPrefix={tenant.skuPrefix}
             categories={categories}

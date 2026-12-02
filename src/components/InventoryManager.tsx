@@ -3,12 +3,11 @@
 import { useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Building2,
   CheckCircle2,
   Eye,
+  FileDown,
   Pencil,
   Plus,
-  RotateCcw,
   ScanLine,
   Search,
   SlidersHorizontal,
@@ -18,8 +17,9 @@ import {
 } from "lucide-react";
 import { ItemDetailsModal } from "@/components/ItemDetailsModal";
 import { LiquidGlassModal } from "@/components/LiquidGlassModal";
-import { normalizeStockMatchKey } from "@/lib/accounting";
 import { formatCurrency } from "@/lib/format";
+import { generateStockOnlyPdf } from "@/lib/pdf/stock-only-pdf";
+import { buildStockOnlyReportData } from "@/lib/stock-pdf-helpers";
 import type {
   Category,
   InventoryItem,
@@ -29,6 +29,7 @@ import type {
 } from "@/types/domain";
 
 interface InventoryManagerProps {
+  shopName?: string;
   currency: string;
   skuPrefix: string;
   categories: Category[];
@@ -63,6 +64,7 @@ function suggestNextSku(skuPrefix: string, items: InventoryItem[]): string {
 }
 
 export function InventoryManager({
+  shopName = "Ali Electronic",
   currency,
   skuPrefix,
   categories,
@@ -72,8 +74,6 @@ export function InventoryManager({
   onOverviewUpdate,
   onOpenBillScanner,
 }: InventoryManagerProps) {
-  const [selectedCategory, setSelectedCategory] = useState<string>("all");
-  const [selectedBrand, setSelectedBrand] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [showAddForm, setShowAddForm] = useState(false);
   const [showCategoryForm, setShowCategoryForm] = useState(false);
@@ -125,55 +125,35 @@ export function InventoryManager({
     [categories],
   );
 
-  const brandOptions = useMemo(() => {
-    const map = new Map<string, { key: string; label: string; count: number }>();
-    for (const item of items) {
-      if (item.isDeleted) continue;
-      if (selectedCategory !== "all" && item.categoryId !== selectedCategory) {
-        continue;
-      }
-      const rawBrand = (item.brand || "").trim().replace(/\s+/g, " ");
-      if (!rawBrand) continue;
-      const key = normalizeStockMatchKey(rawBrand);
-      const existing = map.get(key);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        map.set(key, { key, label: rawBrand, count: 1 });
-      }
-    }
-    return Array.from(map.values()).sort((a, b) =>
-      a.label.localeCompare(b.label),
-    );
-  }, [items, selectedCategory]);
-
-  const activeBrandSelection =
-    selectedBrand === "all" ||
-    brandOptions.some((b) => b.key === selectedBrand)
-      ? selectedBrand
-      : "all";
-
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
       if (item.isDeleted) return false;
-      if (selectedCategory !== "all" && item.categoryId !== selectedCategory) {
-        return false;
-      }
-      if (
-        activeBrandSelection !== "all" &&
-        normalizeStockMatchKey(item.brand) !== activeBrandSelection
-      ) {
-        return false;
-      }
       if (!q) return true;
+      const categoryName =
+        categoryMap.get(item.categoryId)?.name.toLowerCase() ?? "";
       return (
         item.sku.toLowerCase().includes(q) ||
         item.name.toLowerCase().includes(q) ||
-        item.brand.toLowerCase().includes(q)
+        item.brand.toLowerCase().includes(q) ||
+        categoryName.includes(q)
       );
     });
-  }, [items, selectedCategory, activeBrandSelection, searchQuery]);
+  }, [items, searchQuery, categoryMap]);
+
+  function handleDownloadStockPdf() {
+    setError(null);
+    const report = buildStockOnlyReportData({
+      shopName,
+      items: filteredItems,
+      categories,
+      searchQuery,
+    });
+    const filename = generateStockOnlyPdf(report);
+    setNotice(
+      `Downloaded Stock-Only PDF (${filename} · ${report.totalUniqueItems} items, ${report.totalUnitsInStock} units · Prices excluded).`,
+    );
+  }
 
   function openAddModal() {
     setError(null);
@@ -402,7 +382,6 @@ export function InventoryManager({
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to delete category.");
-        if (selectedCategory === category.id) setSelectedCategory("all");
         onOverviewUpdate(data.overview);
         setNotice(`Deleted empty category "${category.name}".`);
       }
@@ -1008,20 +987,47 @@ export function InventoryManager({
         </div>
       )}
 
-      {/* Toolbar */}
+      {/* Toolbar: Search Box + Stock-Only PDF Export + Actions */}
       <div className="glass-card flex flex-col gap-3 rounded-xl p-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative flex-1 sm:max-w-sm">
-          <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-ink-muted" strokeWidth={1.75} />
+        <div className="relative flex-1 sm:max-w-md">
+          <Search
+            className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-ink-muted"
+            strokeWidth={1.75}
+          />
           <input
             type="text"
+            aria-label="Search inventory by name, SKU, brand, or category"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search SKU, model, or brand"
-            className="neu-input min-h-[44px] w-full rounded-lg pl-9 pr-3 text-base sm:h-10 sm:min-h-[40px] sm:text-sm"
+            placeholder="Search name, SKU, brand, or category..."
+            className={`neu-input min-h-[44px] w-full rounded-lg pl-9 text-base sm:h-10 sm:min-h-[40px] sm:text-sm ${
+              searchQuery ? "pr-9" : "pr-3"
+            }`}
           />
+          {searchQuery.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+              title="Clear search"
+              className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-ink-muted transition-colors hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 min-[420px]:grid-cols-2 sm:flex sm:flex-wrap sm:items-center">
+          <button
+            type="button"
+            disabled={filteredItems.length === 0}
+            onClick={handleDownloadStockPdf}
+            title="Download Stock-Only PDF (Prices strictly excluded)"
+            className="neu-btn inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg px-3.5 text-xs font-medium text-ink disabled:cursor-not-allowed disabled:opacity-50 sm:h-10 sm:min-h-[40px] sm:w-auto"
+          >
+            <FileDown className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
+            <span>Download Stock PDF</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowCategoryForm((v) => !v)}
@@ -1040,110 +1046,6 @@ export function InventoryManager({
           </button>
         </div>
       </div>
-
-      {/* Category Filter Pills */}
-      <div className="no-scrollbar flex snap-x touch-pan-x items-center gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
-        <button
-          type="button"
-          onClick={() => setSelectedCategory("all")}
-          className={`tabular-nums min-h-[44px] shrink-0 snap-start whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors sm:min-h-[32px] ${
-            selectedCategory === "all"
-              ? "neu-pill-active"
-              : "neu-btn text-ink-secondary"
-          }`}
-        >
-          All categories ({items.filter((i) => !i.isDeleted).length})
-        </button>
-        {categories.map((cat) => {
-          const count = items.filter(
-            (i) => !i.isDeleted && i.categoryId === cat.id,
-          ).length;
-          const active = selectedCategory === cat.id;
-          return (
-            <button
-              key={cat.id}
-              type="button"
-              onClick={() => setSelectedCategory(cat.id)}
-              className={`tabular-nums min-h-[44px] shrink-0 snap-start whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors sm:min-h-[32px] ${
-                active ? "neu-pill-active" : "neu-btn text-ink-secondary"
-              }`}
-            >
-              {cat.name} ({count})
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Brand / Company Filter Pills + Dropdown */}
-      {brandOptions.length > 0 && (
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="no-scrollbar flex flex-1 snap-x touch-pan-x items-center gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-ink-muted">
-              <Building2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-              Brand:
-            </span>
-            <button
-              type="button"
-              onClick={() => setSelectedBrand("all")}
-              className={`tabular-nums min-h-[40px] shrink-0 snap-start whitespace-nowrap rounded-lg px-3 py-1 text-xs font-medium transition-colors sm:min-h-[30px] ${
-                activeBrandSelection === "all"
-                  ? "neu-pill-active"
-                  : "neu-btn text-ink-secondary"
-              }`}
-            >
-              All brands ({brandOptions.reduce((sum, b) => sum + b.count, 0)})
-            </button>
-            {brandOptions.map((brand) => {
-              const active = activeBrandSelection === brand.key;
-              return (
-                <button
-                  key={brand.key}
-                  type="button"
-                  onClick={() => setSelectedBrand(brand.key)}
-                  className={`tabular-nums min-h-[40px] shrink-0 snap-start whitespace-nowrap rounded-lg px-3 py-1 text-xs font-medium transition-colors sm:min-h-[30px] ${
-                    active ? "neu-pill-active" : "neu-btn text-ink-secondary"
-                  }`}
-                >
-                  {brand.label} ({brand.count})
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <select
-              aria-label="Filter by brand or company"
-              value={activeBrandSelection}
-              onChange={(e) => setSelectedBrand(e.target.value)}
-              className="neu-input min-h-[40px] rounded-lg px-3 text-xs font-medium sm:min-h-[32px]"
-            >
-              <option value="all">Select Brand / Company (All)</option>
-              {brandOptions.map((brand) => (
-                <option key={brand.key} value={brand.key}>
-                  {brand.label} ({brand.count})
-                </option>
-              ))}
-            </select>
-
-            {(selectedCategory !== "all" ||
-              activeBrandSelection !== "all" ||
-              searchQuery.trim() !== "") && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedCategory("all");
-                  setSelectedBrand("all");
-                  setSearchQuery("");
-                }}
-                className="neu-btn inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-ink-secondary sm:min-h-[32px]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Reset
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* Manage Categories Panel */}
       {showCategoryForm && (

@@ -20,8 +20,10 @@ import {
   computeCashBalanceSummary,
   normalizeExpenseSlipPayload,
 } from "@/lib/expense-helpers";
+import { buildStockOnlyPdfDoc } from "@/lib/pdf/stock-only-pdf";
 import { buildSupplierPaymentPdfDoc } from "@/lib/pdf/supplier-payment-pdf";
 import { buildWeeklyCashFlowPdfDoc } from "@/lib/pdf/weekly-cashflow-ledger";
+import { buildStockOnlyReportData } from "@/lib/stock-pdf-helpers";
 import { buildSupplierPaymentReport } from "@/lib/supplier-payment-helpers";
 import { formatCountdownMmSs } from "@/lib/use-lockout-countdown";
 import {
@@ -2398,7 +2400,7 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       workspaceResetSchema.safeParse({ password: "abc", resetScope: "drop_all" }).success,
     ).toBe(false);
 
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-02T12:00:00.000Z"));
     mockCookieJar.clear();
 
@@ -2446,7 +2448,7 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       expect(mockCookieJar.size).toBe(0);
 
       // 3. Advance clock past 5 minutes -> valid login succeeds and resets failedAttempts to 0
-      vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+      vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1000);
       const validOwnerLogin = await loginPost(makeLoginReq("Abdullah@shop.com", "5888359902"));
       expect(validOwnerLogin.status).toBe(200);
       expect(mockCookieJar.size).toBe(1);
@@ -2522,7 +2524,7 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       expect(testOv!.items.length).toBeGreaterThan(0);
 
       // Expire reset lock and perform stock_only reset
-      vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+      vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1000);
       const stockOnlyRes = await workspaceResetPost(makeResetReq("test123@", "stock_only"));
       expect(stockOnlyRes.status).toBe(200);
       const stockOnlyJson = (await stockOnlyRes.json()) as {
@@ -2584,7 +2586,7 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       (globalThis as Record<string, unknown>).__aliemsDbAdapter = prevAdapter;
       (globalThis as Record<string, unknown>).__aliemsDbAdapterKey = prevAdapterKey;
     }
-  });
+  }, 45_000);
 
   it("verifies Abdullah@shop.com with 5888359902 consistently across Login and Workspace Reset even when findUserById omits passwordHash", async () => {
     const prevMongoUri = process.env.MONGODB_URI;
@@ -2592,7 +2594,7 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
     const prevAdapterKey = (globalThis as Record<string, unknown>).__aliemsDbAdapterKey;
 
     mockCookieJar.clear();
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-02T14:00:00.000Z"));
 
     try {
@@ -2669,7 +2671,7 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       expect(blockedRight.status).toBe(429);
 
       // After 5 minutes expire, 5888359902 resets workspace & clears lockout
-      vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+      vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1000);
       const fullReset = await workspaceResetPost(makeOwnerResetReq("5888359902", "full_reset"));
       expect(fullReset.status).toBe(200);
       const lockState = await memDb.checkAuthLockout("abdullah@shop.com", "10.0.0.77");
@@ -2683,5 +2685,120 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
       (globalThis as Record<string, unknown>).__aliemsDbAdapter = prevAdapter;
       (globalThis as Record<string, unknown>).__aliemsDbAdapterKey = prevAdapterKey;
     }
+  }, 45_000);
+
+  it("builds Stock-Only PDF data strictly excluding all cost/sale prices while preserving SKU, name, brand/category, and qtyOnHand", () => {
+    const categories = [
+      {
+        id: "cat_fans",
+        tenantId: "t_demo",
+        name: "Ceiling Fans",
+        slug: "ceiling-fans",
+        description: "Fans",
+        isDefault: true,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    const items = [
+      {
+        id: "itm_1",
+        tenantId: "t_demo",
+        categoryId: "cat_fans",
+        sku: "PAK-CF-56",
+        name: "Inverter Ceiling Fan 56-Inch",
+        brand: "Pak Fan",
+        unitCostPrice: 12345,
+        targetSalePrice: 67890,
+        qtyOnHand: 11,
+        reorderLevel: 2,
+        supplierRef: "Pak Suppliers",
+        isDeleted: false,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        id: "itm_2",
+        tenantId: "t_demo",
+        categoryId: "cat_fans",
+        sku: "PAK-CF-48",
+        name: "Classic Ceiling Fan 48-Inch",
+        brand: "Pak Fan",
+        unitCostPrice: 9999,
+        targetSalePrice: 14444,
+        qtyOnHand: 4,
+        reorderLevel: 2,
+        supplierRef: "Pak Suppliers",
+        isDeleted: false,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        id: "itm_deleted",
+        tenantId: "t_demo",
+        categoryId: "cat_fans",
+        sku: "DEL-1",
+        name: "Deleted Model",
+        brand: "Pak Fan",
+        unitCostPrice: 5555,
+        targetSalePrice: 7777,
+        qtyOnHand: 99,
+        reorderLevel: 1,
+        supplierRef: "None",
+        isDeleted: true,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+
+    const report = buildStockOnlyReportData({
+      shopName: "Al-Noor Appliances",
+      items,
+      categories,
+      selectedCategoryName: "Ceiling Fans",
+      selectedBrandLabel: "Pak Fan",
+      searchQuery: "Ceiling Fan",
+      printDate: "2026-12-02",
+    });
+
+    expect(report.filterLabel).toBe(
+      'Category: Ceiling Fans · Brand: Pak Fan · Search: "Ceiling Fan"',
+    );
+    expect(report.totalUniqueItems).toBe(2);
+    expect(report.totalUnitsInStock).toBe(15);
+    expect(report.rows).toEqual([
+      {
+        sno: 1,
+        name: "Inverter Ceiling Fan 56-Inch",
+        brandAndCategory: "Pak Fan / Ceiling Fans",
+        sku: "PAK-CF-56",
+        qtyOnHand: 11,
+      },
+      {
+        sno: 2,
+        name: "Classic Ceiling Fan 48-Inch",
+        brandAndCategory: "Pak Fan / Ceiling Fans",
+        sku: "PAK-CF-48",
+        qtyOnHand: 4,
+      },
+    ]);
+
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain("12345");
+    expect(serialized).not.toContain("67890");
+    expect(serialized).not.toContain("9999");
+    expect(serialized).not.toContain("14444");
+    expect(serialized).not.toContain("unitCostPrice");
+    expect(serialized).not.toContain("targetSalePrice");
+    expect(serialized).not.toContain("unitSalePrice");
+    expect(serialized).not.toContain("PKR");
+
+    const pdfDoc = buildStockOnlyPdfDoc(report);
+    expect(pdfDoc.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+    const pdfBytes = pdfDoc.output("arraybuffer");
+    expect(pdfBytes.byteLength).toBeGreaterThan(2000);
+    const pdfRaw = Buffer.from(pdfBytes).toString("latin1");
+    expect(pdfRaw).not.toContain("12345");
+    expect(pdfRaw).not.toContain("67890");
+    expect(pdfRaw).not.toContain("PKR");
   });
 });

@@ -194,6 +194,23 @@ export interface SupplierPaymentPdfReportData {
   totalAmountPaid: number;
 }
 
+export interface StockOnlyPdfRow {
+  sno: number;
+  name: string;
+  brandAndCategory: string;
+  sku: string;
+  qtyOnHand: number;
+}
+
+export interface StockOnlyPdfReportData {
+  shopName: string;
+  printDate: string;
+  filterLabel: string;
+  rows: StockOnlyPdfRow[];
+  totalUniqueItems: number;
+  totalUnitsInStock: number;
+}
+
 export interface ShopExpense {
   id: string;
   tenantId: string;
