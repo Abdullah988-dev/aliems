@@ -12,6 +12,33 @@ export function roundMoney(value: number): number {
 }
 
 /**
+ * Normalize brand/model/product text for duplicate-free stock merging:
+ * trims outer spaces, collapses repeated internal whitespace, and lowercases.
+ */
+export function normalizeStockMatchKey(value?: string | null): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+/**
+ * Build a unified normalized key for (Brand + Model/Name) comparison without
+ * duplicating the brand if it already prefixes the item name.
+ */
+export function buildBrandModelMatchKey(
+  brand?: string | null,
+  name?: string | null,
+): string {
+  const b = normalizeStockMatchKey(brand);
+  const n = normalizeStockMatchKey(name);
+  if (!b) return n;
+  if (!n) return b;
+  if (n === b || n.startsWith(`${b} `)) return n;
+  return `${b} ${n}`;
+}
+
+/**
  * Parse an optional price field (accepts null, undefined, or empty string -> null).
  * Throws an Error if a non-empty value is invalid or negative.
  */

@@ -332,6 +332,25 @@ export interface SessionPayload {
 
 export type AuditActionType = "EDIT" | "DELETE";
 
+export type WorkspaceResetScope = "stock_only" | "full_reset";
+
+export interface AuthLockoutRecord {
+  key: string;
+  email: string;
+  ip: string;
+  failedAttempts: number;
+  lockUntil: Date | string | null;
+  updatedAt: string;
+}
+
+export interface AuthLockoutStatus {
+  locked: boolean;
+  failedAttempts: number;
+  remainingAttempts: number;
+  lockUntil: string | null;
+  retryAfterSeconds: number;
+}
+
 export type AuditTargetType =
   | "sale_dispatch"
   | "ledger_entry"

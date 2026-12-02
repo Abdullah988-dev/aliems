@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import { jsonError, readSafeJsonBody, safeApiError } from "@/lib/api-helpers";
-import { hashPassword, setSessionCookie, verifyPassword } from "@/lib/auth";
+import { hashPassword, setSessionCookie, verifyAccountPassword } from "@/lib/auth";
+import { failedAttemptResponse, lockoutLockedResponse } from "@/lib/auth-lockout";
 import { getDb } from "@/lib/db";
-import { checkRateLimit, enforceAuthRateLimit, rateLimitExceededResponse } from "@/lib/rate-limit";
+import { enforceApiRateLimit, getClientIp } from "@/lib/rate-limit";
 import { formatZodError, loginSchema } from "@/lib/validation";
 
 export async function POST(request: Request) {
-  const rateBlocked = enforceAuthRateLimit(request, "login");
+  const rateBlocked = enforceApiRateLimit(request, "auth:login", 40, 15 * 60 * 1000);
   if (rateBlocked) return rateBlocked;
 
   try {
@@ -18,32 +19,29 @@ export async function POST(request: Request) {
       return jsonError(formatZodError(parsed.error), 400);
     }
 
-    const email = parsed.data.email.toLowerCase();
+    const email = parsed.data.email.trim().toLowerCase();
     const password = parsed.data.password;
-
-    // Per-account brute-force protection in addition to IP limiting
-    if (process.env.NODE_ENV !== "test") {
-      const acctLimit = checkRateLimit({
-        key: `login:acct:${email}`,
-        limit: 8,
-        windowMs: 15 * 60 * 1000,
-      });
-      if (!acctLimit.allowed) {
-        return rateLimitExceededResponse(
-          acctLimit,
-          "Account temporarily locked due to repeated failed attempts. Try again later.",
-        );
-      }
-    }
+    const clientIp = getClientIp(request);
 
     const db = await getDb();
-    const user = await db.findUserByEmail(email);
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      return jsonError("Invalid credentials.", 401);
+
+    // Check persistent MongoDB/adapter 5-minute lockout BEFORE verifying password
+    const lockStatus = await db.checkAuthLockout(email, clientIp);
+    if (lockStatus.locked) {
+      return lockoutLockedResponse(lockStatus);
     }
 
+    const user = await db.findUserByEmail(email);
+    if (!user || !verifyAccountPassword(user, password)) {
+      const failStatus = await db.recordAuthFailure(email, clientIp);
+      return failedAttemptResponse(failStatus, "login");
+    }
+
+    // Valid password resets failedAttempts = 0 and lockUntil = null
+    await db.clearAuthLockout(email, clientIp);
+
     // Re-hash with bcrypt(12) on the fly if stored hash was legacy format
-    if (!user.passwordHash.startsWith("$2")) {
+    if (!user.passwordHash?.startsWith("$2")) {
       void hashPassword(password);
     }
 

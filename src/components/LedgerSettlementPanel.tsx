@@ -188,7 +188,9 @@ export function LedgerSettlementPanel({
     try {
       const url =
         pendingDelete.kind === "ledger"
-          ? `/api/ledger/${pendingDelete.entry.id}`
+          ? pendingDelete.entry.type === "SALE_DISPATCH"
+            ? `/api/sales/${pendingDelete.entry.id}`
+            : `/api/ledger/${pendingDelete.entry.id}`
           : `/api/settlements/${pendingDelete.settlement.id}`;
       const res = await fetch(url, { method: "DELETE" });
       const data = await res.json().catch(() => ({}));
@@ -201,7 +203,10 @@ export function LedgerSettlementPanel({
           ? pendingDelete.entry.reference
           : pendingDelete.settlement.reference;
       setSuccessMsg(
-        `Deleted record (${refLabel}), reversed inventory/balance impact, and logged deletion in Owner Audit Trail.`,
+        pendingDelete.kind === "ledger" &&
+          pendingDelete.entry.type === "SALE_DISPATCH"
+          ? `Returned/deleted sale (${refLabel}), restored +${pendingDelete.entry.quantity ?? 0} units back to inventory stock, and recalculated sales, cash & receivables.`
+          : `Deleted record (${refLabel}), reversed inventory/balance impact, and logged deletion in Owner Audit Trail.`,
       );
       setPendingDelete(null);
     } catch (err) {
@@ -231,15 +236,28 @@ export function LedgerSettlementPanel({
         tone="danger"
         title={
           pendingDelete?.kind === "ledger"
-            ? "Delete Ledger Transaction & Reverse Impact"
+            ? pendingDelete.entry.type === "SALE_DISPATCH"
+              ? "Return / Delete Customer Sale & Auto-Restock"
+              : "Delete Ledger Transaction & Reverse Impact"
             : "Delete Weekly Settlement"
         }
-        description="Only owners can delete financial transactions. Deleting this row reverses its stock and balance deltas, recalculates running balances, and logs a permanent entry in the Audit Trail."
+        description={
+          pendingDelete?.kind === "ledger" &&
+          pendingDelete.entry.type === "SALE_DISPATCH"
+            ? `Deleting/returning this sale will add ${pendingDelete.entry.quantity ?? 0} ${(pendingDelete.entry.quantity ?? 0) === 1 ? "unit" : "units"} back to inventory stock and reverse ${formatCurrency(pendingDelete.entry.receivableDelta, currency)} from Total Sales, Remaining Cash, and Running Receivable Balance. Continue?`
+            : "Only owners can delete financial transactions. Deleting this row reverses its stock and balance deltas, recalculates running balances, and logs a permanent entry in the Audit Trail."
+        }
         details={
           pendingDelete?.kind === "ledger"
             ? [
                 { label: "Reference", value: pendingDelete.entry.reference },
-                { label: "Type", value: pendingDelete.entry.type },
+                {
+                  label: "Type",
+                  value:
+                    pendingDelete.entry.type === "SALE_DISPATCH"
+                      ? "Customer Sale Dispatch"
+                      : pendingDelete.entry.type,
+                },
                 {
                   label: "Item / Party",
                   value:
@@ -247,6 +265,21 @@ export function LedgerSettlementPanel({
                     pendingDelete.entry.partyName ||
                     "—",
                 },
+                ...(pendingDelete.entry.type === "SALE_DISPATCH"
+                  ? [
+                      {
+                        label: "Stock Restored",
+                        value: `+${pendingDelete.entry.quantity ?? 0} units (${pendingDelete.entry.itemSku || "SKU"})`,
+                      },
+                      {
+                        label: "Sale Reversed",
+                        value: formatCurrency(
+                          pendingDelete.entry.receivableDelta,
+                          currency,
+                        ),
+                      },
+                    ]
+                  : []),
               ]
             : pendingDelete?.kind === "settlement"
               ? [
@@ -267,7 +300,12 @@ export function LedgerSettlementPanel({
                 ]
               : []
         }
-        confirmLabel="Confirm Delete & Recalculate"
+        confirmLabel={
+          pendingDelete?.kind === "ledger" &&
+          pendingDelete.entry.type === "SALE_DISPATCH"
+            ? "Return Sale & Restock"
+            : "Confirm Delete & Recalculate"
+        }
         onConfirm={handleConfirmDeleteTransaction}
         onCancel={() => {
           if (!deleting) setPendingDelete(null);
@@ -740,8 +778,16 @@ export function LedgerSettlementPanel({
                             </button>
                             <button
                               type="button"
-                              aria-label={`Delete ledger entry ${entry.reference}`}
-                              title="Delete entry & reverse impact"
+                              aria-label={
+                                entry.type === "SALE_DISPATCH"
+                                  ? `Return or delete sale ${entry.reference}`
+                                  : `Delete ledger entry ${entry.reference}`
+                              }
+                              title={
+                                entry.type === "SALE_DISPATCH"
+                                  ? "Return / Delete sale & auto-restock"
+                                  : "Delete entry & reverse impact"
+                              }
                               onClick={() =>
                                 setPendingDelete({ kind: "ledger", entry })
                               }

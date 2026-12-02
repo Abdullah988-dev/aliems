@@ -553,13 +553,27 @@ export function DashboardShell({
           open={pendingOverviewDelete !== null}
           busy={deletingOverview}
           tone="danger"
-          title="Delete Transaction & Reverse Stock / Balance"
-          description="Only owners can delete posted transactions. Deleting this entry automatically reverses its inventory/receivable impact, recalculates running balances, and logs the deletion in the Audit Trail."
+          title={
+            pendingOverviewDelete?.type === "SALE_DISPATCH"
+              ? "Return / Delete Customer Sale & Auto-Restock"
+              : "Delete Transaction & Reverse Stock / Balance"
+          }
+          description={
+            pendingOverviewDelete?.type === "SALE_DISPATCH"
+              ? `Deleting/returning this sale will add ${pendingOverviewDelete.quantity ?? 0} ${(pendingOverviewDelete.quantity ?? 0) === 1 ? "unit" : "units"} back to inventory stock and reverse ${formatCurrency(pendingOverviewDelete.receivableDelta, tenant.currency)} from Total Sales, Remaining Cash, and Running Receivable Balance. Continue?`
+              : "Only owners can delete posted transactions. Deleting this entry automatically reverses its inventory/receivable impact, recalculates running balances, and logs the deletion in the Audit Trail."
+          }
           details={
             pendingOverviewDelete
               ? [
                   { label: "Reference", value: pendingOverviewDelete.reference },
-                  { label: "Type", value: pendingOverviewDelete.type },
+                  {
+                    label: "Type",
+                    value:
+                      pendingOverviewDelete.type === "SALE_DISPATCH"
+                        ? "Customer Sale Dispatch"
+                        : pendingOverviewDelete.type,
+                  },
                   {
                     label: "Item / Party",
                     value:
@@ -567,15 +581,38 @@ export function DashboardShell({
                       pendingOverviewDelete.partyName ||
                       "—",
                   },
+                  ...(pendingOverviewDelete.type === "SALE_DISPATCH"
+                    ? [
+                        {
+                          label: "Stock Restored",
+                          value: `+${pendingOverviewDelete.quantity ?? 0} units (${pendingOverviewDelete.itemSku || "SKU"})`,
+                        },
+                        {
+                          label: "Sale Reversed",
+                          value: formatCurrency(
+                            pendingOverviewDelete.receivableDelta,
+                            tenant.currency,
+                          ),
+                        },
+                      ]
+                    : []),
                 ]
               : []
           }
-          confirmLabel="Confirm Delete"
+          confirmLabel={
+            pendingOverviewDelete?.type === "SALE_DISPATCH"
+              ? "Return Sale & Restock"
+              : "Confirm Delete"
+          }
           onConfirm={async () => {
             if (!pendingOverviewDelete || deletingOverview) return;
             setDeletingOverview(true);
             try {
-              const res = await fetch(`/api/ledger/${pendingOverviewDelete.id}`, {
+              const deleteUrl =
+                pendingOverviewDelete.type === "SALE_DISPATCH"
+                  ? `/api/sales/${pendingOverviewDelete.id}`
+                  : `/api/ledger/${pendingOverviewDelete.id}`;
+              const res = await fetch(deleteUrl, {
                 method: "DELETE",
               });
               const data = await res.json().catch(() => ({}));
@@ -585,7 +622,10 @@ export function DashboardShell({
               onOverviewUpdate(data.overview as TenantOverview);
               setFlashToastState({
                 kind: "success",
-                message: `Deleted record (${pendingOverviewDelete.reference}), reversed stock/balance impact, and logged deletion in Audit Trail.`,
+                message:
+                  pendingOverviewDelete.type === "SALE_DISPATCH"
+                    ? `Returned/deleted sale (${pendingOverviewDelete.reference}), restored +${pendingOverviewDelete.quantity ?? 0} units to inventory stock, and updated sales & receivables.`
+                    : `Deleted record (${pendingOverviewDelete.reference}), reversed stock/balance impact, and logged deletion in Audit Trail.`,
               });
               setPendingOverviewDelete(null);
             } catch (err) {
@@ -803,8 +843,16 @@ export function DashboardShell({
                                   </button>
                                   <button
                                     type="button"
-                                    aria-label={`Delete entry ${entry.reference}`}
-                                    title="Delete transaction & reverse impact"
+                                    aria-label={
+                                      entry.type === "SALE_DISPATCH"
+                                        ? `Return or delete sale ${entry.reference}`
+                                        : `Delete entry ${entry.reference}`
+                                    }
+                                    title={
+                                      entry.type === "SALE_DISPATCH"
+                                        ? "Return / Delete sale & auto-restock"
+                                        : "Delete transaction & reverse impact"
+                                    }
                                     onClick={() => setPendingOverviewDelete(entry)}
                                     className="neu-btn inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted hover:text-rose-400"
                                   >
@@ -890,6 +938,9 @@ export function DashboardShell({
           <WorkspaceSettings
             overview={overview}
             onOverviewUpdate={onOverviewUpdate}
+            onSuccessToast={(message) =>
+              setFlashToastState({ kind: "success", message })
+            }
           />
         )}
       </main>

@@ -3,10 +3,12 @@
 import { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Building2,
   CheckCircle2,
   Eye,
   Pencil,
   Plus,
+  RotateCcw,
   ScanLine,
   Search,
   SlidersHorizontal,
@@ -16,6 +18,7 @@ import {
 } from "lucide-react";
 import { ItemDetailsModal } from "@/components/ItemDetailsModal";
 import { LiquidGlassModal } from "@/components/LiquidGlassModal";
+import { normalizeStockMatchKey } from "@/lib/accounting";
 import { formatCurrency } from "@/lib/format";
 import type {
   Category,
@@ -70,6 +73,7 @@ export function InventoryManager({
   onOpenBillScanner,
 }: InventoryManagerProps) {
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
+  const [selectedBrand, setSelectedBrand] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [showAddForm, setShowAddForm] = useState(false);
   const [showCategoryForm, setShowCategoryForm] = useState(false);
@@ -121,11 +125,45 @@ export function InventoryManager({
     [categories],
   );
 
+  const brandOptions = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number }>();
+    for (const item of items) {
+      if (item.isDeleted) continue;
+      if (selectedCategory !== "all" && item.categoryId !== selectedCategory) {
+        continue;
+      }
+      const rawBrand = (item.brand || "").trim().replace(/\s+/g, " ");
+      if (!rawBrand) continue;
+      const key = normalizeStockMatchKey(rawBrand);
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(key, { key, label: rawBrand, count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.label.localeCompare(b.label),
+    );
+  }, [items, selectedCategory]);
+
+  const activeBrandSelection =
+    selectedBrand === "all" ||
+    brandOptions.some((b) => b.key === selectedBrand)
+      ? selectedBrand
+      : "all";
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
       if (item.isDeleted) return false;
       if (selectedCategory !== "all" && item.categoryId !== selectedCategory) {
+        return false;
+      }
+      if (
+        activeBrandSelection !== "all" &&
+        normalizeStockMatchKey(item.brand) !== activeBrandSelection
+      ) {
         return false;
       }
       if (!q) return true;
@@ -135,7 +173,7 @@ export function InventoryManager({
         item.brand.toLowerCase().includes(q)
       );
     });
-  }, [items, selectedCategory, searchQuery]);
+  }, [items, selectedCategory, activeBrandSelection, searchQuery]);
 
   function openAddModal() {
     setError(null);
@@ -191,7 +229,11 @@ export function InventoryManager({
       onOverviewUpdate(nextOverview);
       setShowAddForm(false);
       setNewSku(suggestNextSku(skuPrefix, nextOverview.items));
-      setNotice(`Added SKU ${data.item.sku} (${data.item.name}).`);
+      setNotice(
+        data.ledgerEntry?.type === "STOCK_IN"
+          ? `Smart-merged +${newQty || 0} units into existing SKU ${data.item.sku} (${data.item.name}) · New Qty: ${data.item.qtyOnHand}.`
+          : `Added SKU ${data.item.sku} (${data.item.name}).`,
+      );
     } catch (err) {
       setModalError(err instanceof Error ? err.message : "Failed to add SKU.");
     } finally {
@@ -1031,6 +1073,77 @@ export function InventoryManager({
           );
         })}
       </div>
+
+      {/* Brand / Company Filter Pills + Dropdown */}
+      {brandOptions.length > 0 && (
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="no-scrollbar flex flex-1 snap-x touch-pan-x items-center gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-ink-muted">
+              <Building2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+              Brand:
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedBrand("all")}
+              className={`tabular-nums min-h-[40px] shrink-0 snap-start whitespace-nowrap rounded-lg px-3 py-1 text-xs font-medium transition-colors sm:min-h-[30px] ${
+                activeBrandSelection === "all"
+                  ? "neu-pill-active"
+                  : "neu-btn text-ink-secondary"
+              }`}
+            >
+              All brands ({brandOptions.reduce((sum, b) => sum + b.count, 0)})
+            </button>
+            {brandOptions.map((brand) => {
+              const active = activeBrandSelection === brand.key;
+              return (
+                <button
+                  key={brand.key}
+                  type="button"
+                  onClick={() => setSelectedBrand(brand.key)}
+                  className={`tabular-nums min-h-[40px] shrink-0 snap-start whitespace-nowrap rounded-lg px-3 py-1 text-xs font-medium transition-colors sm:min-h-[30px] ${
+                    active ? "neu-pill-active" : "neu-btn text-ink-secondary"
+                  }`}
+                >
+                  {brand.label} ({brand.count})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <select
+              aria-label="Filter by brand or company"
+              value={activeBrandSelection}
+              onChange={(e) => setSelectedBrand(e.target.value)}
+              className="neu-input min-h-[40px] rounded-lg px-3 text-xs font-medium sm:min-h-[32px]"
+            >
+              <option value="all">Select Brand / Company (All)</option>
+              {brandOptions.map((brand) => (
+                <option key={brand.key} value={brand.key}>
+                  {brand.label} ({brand.count})
+                </option>
+              ))}
+            </select>
+
+            {(selectedCategory !== "all" ||
+              activeBrandSelection !== "all" ||
+              searchQuery.trim() !== "") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCategory("all");
+                  setSelectedBrand("all");
+                  setSearchQuery("");
+                }}
+                className="neu-btn inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-ink-secondary sm:min-h-[32px]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Manage Categories Panel */}
       {showCategoryForm && (

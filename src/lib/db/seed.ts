@@ -9,6 +9,7 @@ import { hashPassword } from "@/lib/auth";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
 import type {
   AuditLogEntry,
+  AuthLockoutRecord,
   Category,
   InventoryItem,
   LedgerEntry,
@@ -33,17 +34,117 @@ export interface SeedDataset {
   weeklyCycles?: WeeklyCycle[];
   supplierPayments?: SupplierPaymentEntry[];
   auditLogs?: AuditLogEntry[];
+  authLockouts?: AuthLockoutRecord[];
 }
 
-export const DEMO_ACCOUNT_PASSWORD = "aliems-demo-pass";
+export const OWNER_DEFAULT_EMAIL = "abdullah@shop.com";
+export const OWNER_DEFAULT_PASSWORD =
+  process.env.ALIEMS_OWNER_PASSWORD?.trim() || "5888359902";
+export const TEST_SANDBOX_TENANT_ID = "tenant_testing_sandbox";
+export const TEST_SANDBOX_EMAIL = "test@test.com";
+export const TEST_SANDBOX_PASSWORD =
+  process.env.ALIEMS_TEST_PASSWORD?.trim() || "test123@";
+
+export function buildDedicatedTestingTenantBundle(): {
+  tenant: Tenant;
+  user: User;
+  categories: Category[];
+  items: InventoryItem[];
+  ledger: LedgerEntry[];
+} {
+  const now = new Date();
+  const hoursAgo = (h: number) =>
+    new Date(now.getTime() - h * 3600 * 1000).toISOString();
+
+  const tenantId = TEST_SANDBOX_TENANT_ID;
+  const userId = "user_testing_sandbox_owner";
+  const preset = BUSINESS_PRESETS.appliances;
+
+  const tenant: Tenant = {
+    id: tenantId,
+    businessName: "AliEMS Testing Sandbox",
+    businessType: "appliances",
+    currency: "PKR",
+    skuPrefix: "TST",
+    createdAt: hoursAgo(100),
+  };
+
+  const user: User = {
+    id: userId,
+    tenantId,
+    fullName: "Testing User",
+    email: TEST_SANDBOX_EMAIL,
+    passwordHash: hashPassword(TEST_SANDBOX_PASSWORD),
+    role: "owner",
+    createdAt: hoursAgo(100),
+  };
+
+  const categories: Category[] = preset.categories.map((c, idx) => ({
+    id: `cat_tst_${idx + 1}`,
+    tenantId,
+    name: c.name,
+    slug: slugifyCategory(c.name),
+    description: c.description,
+    isDefault: true,
+    createdAt: hoursAgo(100),
+  }));
+
+  const findCat = (name: string) =>
+    categories.find((c) => c.name === name)?.id || categories[0].id;
+
+  const items: InventoryItem[] = preset.starterItems.map((s, idx) => ({
+    id: `item_tst_${idx + 1}`,
+    tenantId,
+    categoryId: findCat(s.categoryName),
+    sku: `${tenant.skuPrefix}-${s.skuSuffix}`,
+    name: s.name,
+    brand: s.brand,
+    unitCostPrice: s.unitCostPrice,
+    targetSalePrice: s.targetSalePrice ?? null,
+    qtyOnHand: s.qtyOnHand,
+    reorderLevel: s.reorderLevel,
+    supplierRef: s.supplierRef,
+    isDeleted: false,
+    createdAt: hoursAgo(80),
+    updatedAt: hoursAgo(10),
+  }));
+
+  const ledger: LedgerEntry[] = [];
+  let runningInv = 0;
+  for (const it of items) {
+    const costVal = it.qtyOnHand * it.unitCostPrice;
+    runningInv += costVal;
+    ledger.push({
+      id: `led_tst_open_${it.id}`,
+      tenantId,
+      type: "OPENING_STOCK",
+      itemId: it.id,
+      itemSku: it.sku,
+      itemName: it.name,
+      itemBrand: it.brand,
+      quantity: it.qtyOnHand,
+      unitCostPrice: it.unitCostPrice,
+      inventoryCostDelta: costVal,
+      receivableDelta: 0,
+      inventoryCostBalanceAfter: runningInv,
+      receivableBalanceAfter: 0,
+      reference: `INIT-${it.sku}`,
+      notes: "Testing sandbox opening stock batch",
+      createdByUserId: userId,
+      createdAt: hoursAgo(60),
+    });
+  }
+
+  return { tenant, user, categories, items, ledger };
+}
 
 export function buildDemoSeedDataset(): SeedDataset {
   const now = new Date();
   const hoursAgo = (h: number) => new Date(now.getTime() - h * 3600 * 1000).toISOString();
 
-  const passwordHash = hashPassword(DEMO_ACCOUNT_PASSWORD);
+  const ownerPasswordHash = hashPassword(OWNER_DEFAULT_PASSWORD);
 
-  // Tenant 1: Appliances Store (Al-Noor Appliances)
+  // Tenant 1: Owner Business Workspace (Abdullah)
   const t1Id = "tenant_alnoor_appliances";
   const u1Id = "user_alnoor_owner";
   const t1Preset = BUSINESS_PRESETS.appliances;
@@ -60,9 +161,9 @@ export function buildDemoSeedDataset(): SeedDataset {
   const u1: User = {
     id: u1Id,
     tenantId: t1Id,
-    fullName: "Tariq Mahmood",
-    email: "appliances@aliems.demo",
-    passwordHash,
+    fullName: "Abdullah",
+    email: OWNER_DEFAULT_EMAIL,
+    passwordHash: ownerPasswordHash,
     role: "owner",
     createdAt: hoursAgo(120),
   };
@@ -230,97 +331,20 @@ export function buildDemoSeedDataset(): SeedDataset {
     createdAt: hoursAgo(3),
   });
 
-  // Tenant 2: Mobile Shop (CellCore Hub) — completely isolated second tenant
-  const t2Id = "tenant_cellcore_mobile";
-  const u2Id = "user_cellcore_owner";
-  const t2Preset = BUSINESS_PRESETS.mobile;
-
-  const t2: Tenant = {
-    id: t2Id,
-    businessName: "CellCore Hub",
-    businessType: "mobile",
-    currency: "PKR",
-    skuPrefix: "MOB",
-    createdAt: hoursAgo(100),
-  };
-
-  const u2: User = {
-    id: u2Id,
-    tenantId: t2Id,
-    fullName: "Bilal Raza",
-    email: "mobile@aliems.demo",
-    passwordHash,
-    role: "owner",
-    createdAt: hoursAgo(100),
-  };
-
-  const t2Categories: Category[] = t2Preset.categories.map((c, idx) => ({
-    id: `cat_t2_${idx + 1}`,
-    tenantId: t2Id,
-    name: c.name,
-    slug: slugifyCategory(c.name),
-    description: c.description,
-    isDefault: true,
-    createdAt: hoursAgo(100),
-  }));
-
-  const findT2Cat = (name: string) =>
-    t2Categories.find((c) => c.name === name)?.id || t2Categories[0].id;
-
-  const t2Items: InventoryItem[] = t2Preset.starterItems.map((s, idx) => ({
-    id: `item_t2_${idx + 1}`,
-    tenantId: t2Id,
-    categoryId: findT2Cat(s.categoryName),
-    sku: `${t2.skuPrefix}-${s.skuSuffix}`,
-    name: s.name,
-    brand: s.brand,
-    unitCostPrice: s.unitCostPrice,
-    targetSalePrice: s.targetSalePrice ?? null,
-    qtyOnHand: s.qtyOnHand,
-    reorderLevel: s.reorderLevel,
-    supplierRef: s.supplierRef,
-    isDeleted: false,
-    createdAt: hoursAgo(80),
-    updatedAt: hoursAgo(10),
-  }));
-
-  const t2Ledger: LedgerEntry[] = [];
-  let t2Inv = 0;
-  for (const it of t2Items) {
-    const costVal = it.qtyOnHand * it.unitCostPrice;
-    t2Inv += costVal;
-    t2Ledger.push({
-      id: `led_t2_open_${it.id}`,
-      tenantId: t2Id,
-      type: "OPENING_STOCK",
-      itemId: it.id,
-      itemSku: it.sku,
-      itemName: it.name,
-      itemBrand: it.brand,
-      quantity: it.qtyOnHand,
-      unitCostPrice: it.unitCostPrice,
-      inventoryCostDelta: costVal,
-      receivableDelta: 0,
-      inventoryCostBalanceAfter: t2Inv,
-      receivableBalanceAfter: 0,
-      reference: `INIT-${it.sku}`,
-      notes: "Initial stock batch capitalization at cost",
-      createdByUserId: u2Id,
-      createdAt: hoursAgo(60),
-    });
-  }
+  // Tenant 2: Isolated Testing Sandbox Account (test@test.com)
+  const testingBundle = buildDedicatedTestingTenantBundle();
 
   void computeInventoryAssetValue;
   void computeRunningReceivableBalance;
   void crypto;
 
   return {
-    tenants: [t1, t2],
-    users: [u1, u2],
-    categories: [...t1Categories, ...t2Categories],
-    items: [...t1Items, ...t2Items],
+    tenants: [t1, testingBundle.tenant],
+    users: [u1, testingBundle.user],
+    categories: [...t1Categories, ...testingBundle.categories],
+    items: [...t1Items, ...testingBundle.items],
     suppliers: [],
-    ledger: [...t1Ledger, ...t2Ledger],
+    ledger: [...t1Ledger, ...testingBundle.ledger],
     settlements: t1Settlements,
   };
 }

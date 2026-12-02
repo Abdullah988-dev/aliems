@@ -422,6 +422,13 @@ export const commitSaleBillSchema = z
   })
   .strict();
 
+export const workspaceResetSchema = z
+  .object({
+    password: z.string().min(1, "Current login password is required.").max(200),
+    resetScope: z.enum(["stock_only", "full_reset"]),
+  })
+  .strict();
+
 export function formatZodError(err: z.ZodError): string {
   const first = err.issues[0];
   return first?.message || "Invalid input provided.";

@@ -219,7 +219,9 @@ export function TransactionEditModal({
     try {
       const url =
         target.kind === "ledger"
-          ? `/api/ledger/${target.entry.id}`
+          ? target.entry.type === "SALE_DISPATCH"
+            ? `/api/sales/${target.entry.id}`
+            : `/api/ledger/${target.entry.id}`
           : target.kind === "settlement"
             ? `/api/settlements/${target.settlement.id}`
             : `/api/supplier-payments/${target.payment.id}`;
@@ -238,7 +240,9 @@ export function TransactionEditModal({
             ? target.settlement.reference
             : target.payment.partyName;
       onSuccess(
-        `Deleted record (${label}), reversed stock/balance impact, and logged deletion in Audit Trail.`,
+        target.kind === "ledger" && target.entry.type === "SALE_DISPATCH"
+          ? `Returned/deleted sale (${label}), restored +${target.entry.quantity ?? 0} units to inventory stock, and recalculated sales, cash & receivables.`
+          : `Deleted record (${label}), reversed stock/balance impact, and logged deletion in Audit Trail.`,
       );
       onClose();
     } catch (err) {
@@ -846,33 +850,47 @@ export function TransactionEditModal({
           <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
               {confirmDelete ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={deleting || saving}
-                    onClick={handleDeleteRecord}
-                    className="neu-btn-danger inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold disabled:opacity-50"
-                  >
-                    {deleting ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        Deleting...
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Confirm Delete
-                      </>
+                <div className="flex flex-col gap-2">
+                  {target.kind === "ledger" &&
+                    target.entry.type === "SALE_DISPATCH" && (
+                      <p className="text-[11px] font-medium text-warning">
+                        Deleting/returning this sale will add{" "}
+                        {target.entry.quantity ?? 0}{" "}
+                        {(target.entry.quantity ?? 0) === 1 ? "unit" : "units"}{" "}
+                        back to inventory stock. Continue?
+                      </p>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={deleting}
-                    onClick={() => setConfirmDelete(false)}
-                    className="neu-btn min-h-[40px] rounded-xl px-3 text-xs text-ink-secondary"
-                  >
-                    Keep
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={deleting || saving}
+                      onClick={handleDeleteRecord}
+                      className="neu-btn-danger inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold disabled:opacity-50"
+                    >
+                      {deleting ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Processing...
+                        </>
+                      ) : (
+                        <>
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {target.kind === "ledger" &&
+                          target.entry.type === "SALE_DISPATCH"
+                            ? "Confirm Return & Restock"
+                            : "Confirm Delete"}
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => setConfirmDelete(false)}
+                      className="neu-btn min-h-[40px] rounded-xl px-3 text-xs text-ink-secondary"
+                    >
+                      Keep
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <button
@@ -882,7 +900,10 @@ export function TransactionEditModal({
                   className="neu-btn-danger inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-medium sm:w-auto"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  Delete
+                  {target.kind === "ledger" &&
+                  target.entry.type === "SALE_DISPATCH"
+                    ? "Return / Delete Sale"
+                    : "Delete"}
                 </button>
               )}
             </div>

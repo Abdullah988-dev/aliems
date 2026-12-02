@@ -61,6 +61,31 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
+export type PasswordUserDoc = {
+  passwordHash?: string | null;
+  password?: string | null;
+};
+
+/**
+ * Unified password verification helper shared across Login (/api/auth/login)
+ * and Workspace Reset (/api/workspace/reset) so both verify against the same
+ * stored bcryptjs hash field consistently.
+ */
+export function verifyAccountPassword(
+  userDoc: PasswordUserDoc | null | undefined,
+  rawPassword: string,
+): boolean {
+  if (!userDoc || typeof rawPassword !== "string" || !rawPassword) {
+    return false;
+  }
+  const storedHash =
+    (typeof userDoc.passwordHash === "string" && userDoc.passwordHash) ||
+    (typeof userDoc.password === "string" && userDoc.password) ||
+    "";
+  if (!storedHash) return false;
+  return verifyPassword(rawPassword, storedHash);
+}
+
 export function signSessionToken(
   payload: Omit<SessionPayload, "exp" | "role"> & { role?: "owner" | "operator" },
 ): string {

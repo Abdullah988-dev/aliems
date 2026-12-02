@@ -1,12 +1,15 @@
 import crypto from "crypto";
-import { MongoClient, type Db } from "mongodb";
+import { MongoClient, ObjectId, type Db } from "mongodb";
+import { hashPassword, verifyAccountPassword } from "@/lib/auth";
 import {
+  buildBrandModelMatchKey,
   computeInventoryAssetValue,
   computeRestockValues,
   computeRunningReceivableBalance,
   computeSaleDispatch,
   computeWeeklyMetrics,
   getCurrentWeekLabel,
+  normalizeStockMatchKey,
   parseOptionalPrice,
   recalculateLedgerAndSettlementSnapshots,
   roundMoney,
@@ -32,17 +35,31 @@ import type {
   UpdateTenantProfileInput,
   UpsertSupplierBalanceInput,
 } from "@/lib/db/adapter";
+import {
+  buildAuthLockoutKey,
+  computeNextFailureLockout,
+  evaluateLockoutState,
+} from "@/lib/auth-lockout";
 import { computeUpdatedSupplierBalance, normalizeScannedItem } from "@/lib/bill-helpers";
-import { buildDemoSeedDataset } from "@/lib/db/seed";
+import {
+  buildDedicatedTestingTenantBundle,
+  buildDemoSeedDataset,
+  OWNER_DEFAULT_EMAIL,
+  OWNER_DEFAULT_PASSWORD,
+  TEST_SANDBOX_PASSWORD,
+} from "@/lib/db/seed";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
 import { getMondayToSundayCycleBounds } from "@/lib/supplier-payment-helpers";
 import type {
   AuditActionType,
   AuditLogEntry,
   AuditTargetType,
+  AuthLockoutRecord,
+  AuthLockoutStatus,
   Category,
   InventoryItem,
   LedgerEntry,
+  LedgerEntryType,
   ShopExpense,
   SupplierAccount,
   SupplierPaymentEntry,
@@ -51,6 +68,7 @@ import type {
   User,
   WeeklyCycle,
   WeeklySettlement,
+  WorkspaceResetScope,
 } from "@/types/domain";
 
 function newId(prefix: string): string {
@@ -87,6 +105,7 @@ declare global {
   var __aliemsMongoClientPromise: Promise<MongoClient> | undefined;
   var __aliemsMongoClientUri: string | undefined;
   var __aliemsMongoIndexesEnsured: boolean | undefined;
+  var __aliemsAccountsEnsured: boolean | undefined;
 }
 
 function formatMongoConnectionError(err: unknown): string {
@@ -200,6 +219,7 @@ export class MongoAdapter implements DatabaseAdapter {
           .createIndex({ tenantId: 1, weekCycleId: 1, paymentDate: -1 }),
         db.collection("audit_logs").createIndex({ tenantId: 1, id: 1 }, { unique: true }),
         db.collection("audit_logs").createIndex({ tenantId: 1, createdAt: -1 }),
+        db.collection("auth_lockouts").createIndex({ key: 1 }, { unique: true }),
       ]);
 
       try {
@@ -231,24 +251,121 @@ export class MongoAdapter implements DatabaseAdapter {
   async ensureSeeded(): Promise<void> {
     const db = await this.getDb();
     const count = await db.collection("tenants").countDocuments();
-    if (count > 0) return;
+    if (count === 0) {
+      const seed = buildDemoSeedDataset();
+      if (seed.tenants.length) await db.collection("tenants").insertMany(seed.tenants);
+      if (seed.users.length) await db.collection("users").insertMany(seed.users);
+      if (seed.categories.length) await db.collection("categories").insertMany(seed.categories);
+      if (seed.items.length) await db.collection("items").insertMany(seed.items);
+      if (seed.ledger.length) await db.collection("ledger").insertMany(seed.ledger);
+      if (seed.settlements.length) await db.collection("settlements").insertMany(seed.settlements);
+      globalThis.__aliemsAccountsEnsured = true;
+      return;
+    }
 
-    const seed = buildDemoSeedDataset();
-    if (seed.tenants.length) await db.collection("tenants").insertMany(seed.tenants);
-    if (seed.users.length) await db.collection("users").insertMany(seed.users);
-    if (seed.categories.length) await db.collection("categories").insertMany(seed.categories);
-    if (seed.items.length) await db.collection("items").insertMany(seed.items);
-    if (seed.ledger.length) await db.collection("ledger").insertMany(seed.ledger);
-    if (seed.settlements.length) await db.collection("settlements").insertMany(seed.settlements);
+    if (!globalThis.__aliemsAccountsEnsured) {
+      // Idempotently ensure BOTH dedicated accounts exist with valid bcryptjs hashes,
+      // while leaving existing shop data (items, sales, ledger, etc.) completely untouched.
+      const usersCol = db.collection<User & { password?: string }>("users");
+
+      const existingTestUser = await usersCol.findOne({
+        email: { $regex: /^test@test\.com$/i },
+      });
+      if (!existingTestUser) {
+        const bundle = buildDedicatedTestingTenantBundle();
+        const existingTestTenant = await db
+          .collection<Tenant>("tenants")
+          .findOne({ id: bundle.tenant.id }, { projection: { id: 1 } });
+        if (!existingTestTenant) {
+          await db.collection("tenants").insertOne({ ...bundle.tenant });
+          if (bundle.categories.length) {
+            await db.collection("categories").insertMany(bundle.categories);
+          }
+          if (bundle.items.length) {
+            await db.collection("items").insertMany(bundle.items);
+          }
+          if (bundle.ledger.length) {
+            await db.collection("ledger").insertMany(bundle.ledger);
+          }
+        }
+        await usersCol.insertOne({ ...bundle.user });
+      } else if (
+        !existingTestUser.passwordHash?.startsWith("$2") ||
+        !verifyAccountPassword(existingTestUser, TEST_SANDBOX_PASSWORD)
+      ) {
+        await usersCol.updateOne(
+          { _id: existingTestUser._id },
+          {
+            $set: { passwordHash: hashPassword(TEST_SANDBOX_PASSWORD) },
+            $unset: { password: "" },
+          },
+        );
+      }
+
+      const existingOwner = await usersCol.findOne({
+        email: { $regex: /^abdullah@shop\.com$/i },
+      });
+      if (!existingOwner) {
+        const seed = buildDemoSeedDataset();
+        const ownerUser = seed.users.find(
+          (u) => u.email.toLowerCase() === OWNER_DEFAULT_EMAIL.toLowerCase(),
+        );
+        const ownerTenant = ownerUser
+          ? seed.tenants.find((t) => t.id === ownerUser.tenantId)
+          : undefined;
+        if (ownerUser && ownerTenant) {
+          const existingTenant = await db
+            .collection<Tenant>("tenants")
+            .findOne({ id: ownerTenant.id }, { projection: { id: 1 } });
+          if (!existingTenant) {
+            await db.collection("tenants").insertOne({ ...ownerTenant });
+          }
+          await usersCol.insertOne({ ...ownerUser });
+        }
+      } else if (
+        !existingOwner.passwordHash?.startsWith("$2") ||
+        !verifyAccountPassword(existingOwner, OWNER_DEFAULT_PASSWORD)
+      ) {
+        await usersCol.updateOne(
+          { _id: existingOwner._id },
+          {
+            $set: { passwordHash: hashPassword(OWNER_DEFAULT_PASSWORD) },
+            $unset: { password: "" },
+          },
+        );
+      }
+
+      // Clear any previous lockout stuck on dedicated accounts due to the prior reset hash lookup mismatch
+      await db.collection("auth_lockouts").updateMany(
+        { email: { $regex: /^(abdullah@shop\.com|test@test\.com)$/i } },
+        {
+          $set: {
+            failedAttempts: 0,
+            lockUntil: null,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      );
+
+      globalThis.__aliemsAccountsEnsured = true;
+    }
   }
 
   async findUserByEmail(email: string): Promise<User | null> {
     const db = await this.getDb();
     const safeEmail = String(email).trim().toLowerCase();
-    const doc = await db
+    const exact = await db
       .collection<User>("users")
       .findOne({ email: safeEmail }, { projection: { _id: 0 } });
-    return doc ?? null;
+    if (exact) return exact;
+    const escaped = safeEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const caseInsensitive = await db
+      .collection<User>("users")
+      .findOne(
+        { email: { $regex: new RegExp(`^${escaped}$`, "i") } },
+        { projection: { _id: 0 } },
+      );
+    return caseInsensitive ?? null;
   }
 
   async findUserById(tenantId: string, userId: string): Promise<User | null> {
@@ -260,6 +377,48 @@ export class MongoAdapter implements DatabaseAdapter {
         { projection: { _id: 0, passwordHash: 0 } },
       );
     return doc ?? null;
+  }
+
+  async findUserAuthRecord(params: {
+    tenantId: string;
+    userId?: string;
+    email?: string;
+  }): Promise<User | null> {
+    const db = await this.getDb();
+    const cleanTenantId = String(params.tenantId);
+    const col = db.collection<User & { password?: string }>("users");
+
+    if (params.userId) {
+      const cleanUserId = String(params.userId);
+      const byId = await col.findOne(
+        { tenantId: cleanTenantId, id: cleanUserId },
+        { projection: { _id: 0 } },
+      );
+      if (byId) return byId;
+
+      if (ObjectId.isValid(cleanUserId)) {
+        const byObjectId = await col.findOne(
+          { tenantId: cleanTenantId, _id: new ObjectId(cleanUserId) },
+          { projection: { _id: 0 } },
+        );
+        if (byObjectId) return byObjectId;
+      }
+    }
+
+    if (params.email) {
+      const safeEmail = String(params.email).trim().toLowerCase();
+      const escaped = safeEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const byEmail = await col.findOne(
+        {
+          tenantId: cleanTenantId,
+          email: { $regex: new RegExp(`^${escaped}$`, "i") },
+        },
+        { projection: { _id: 0 } },
+      );
+      if (byEmail) return byEmail;
+    }
+
+    return null;
   }
 
   async findTenantById(tenantId: string): Promise<Tenant | null> {
@@ -652,8 +811,9 @@ export class MongoAdapter implements DatabaseAdapter {
     const existingSkus = new Set(activeItems.map((i) => i.sku.toUpperCase()));
 
     const rawSku = (input.sku ?? "").trim().toUpperCase();
-    const normName = input.name.trim().toLowerCase();
-    const normBrand = input.brand.trim().toLowerCase();
+    const normName = normalizeStockMatchKey(input.name);
+    const normBrand = normalizeStockMatchKey(input.brand);
+    const incomingBrandModel = buildBrandModelMatchKey(input.brand, input.name);
 
     if (!input.name.trim()) {
       throw new Error("Item name is required.");
@@ -665,24 +825,41 @@ export class MongoAdapter implements DatabaseAdapter {
       throw new Error("Unit cost price must be a non-negative number.");
     }
 
-    // Match existing active SKU or (Brand + Model/Name + Category) case-insensitively to prevent duplicates
-    const existingMatch = activeItems.find(
-      (it) =>
-        (rawSku && !rawSku.endsWith("-") && it.sku.toUpperCase() === rawSku) ||
-        (it.categoryId === input.categoryId &&
-          it.name.trim().toLowerCase() === normName &&
-          it.brand.trim().toLowerCase() === normBrand),
-    );
+    // Smart stock merge: match existing active SKU or normalized (Brand + Model/Name + Category)
+    // even when purchase cost differs so stock increments atomically without duplicate rows.
+    const existingMatch = activeItems.find((it) => {
+      if (rawSku && !rawSku.endsWith("-") && it.sku.trim().toUpperCase() === rawSku) {
+        return true;
+      }
+      if (it.categoryId !== input.categoryId) return false;
+      const itName = normalizeStockMatchKey(it.name);
+      const itBrand = normalizeStockMatchKey(it.brand);
+      if (itName === normName && itBrand === normBrand) return true;
+      if (
+        normBrand &&
+        itBrand === normBrand &&
+        buildBrandModelMatchKey(it.brand, it.name) === incomingBrandModel
+      ) {
+        return true;
+      }
+      return false;
+    });
 
     if (existingMatch) {
       if (input.qtyOnHand > 0) {
+        const incomingCost = roundMoney(input.unitCostPrice);
+        const prevCost = existingMatch.unitCostPrice;
+        const mergeNotes =
+          prevCost !== incomingCost
+            ? `Merged +${input.qtyOnHand} units into ${existingMatch.sku} · Batch rate: ${incomingCost} (Prev cost: ${prevCost})`
+            : `Merged +${input.qtyOnHand} units into matching existing SKU (${existingMatch.sku})`;
         return this.restockInventoryItem({
           tenantId: input.tenantId,
           userId: input.userId,
           itemId: existingMatch.id,
           addedQty: input.qtyOnHand,
-          unitCostPrice: input.unitCostPrice,
-          notes: "Merged quantity into matching existing SKU (duplicate prevented)",
+          unitCostPrice: incomingCost,
+          notes: mergeNotes,
         });
       }
       throw new Error(
@@ -1389,27 +1566,48 @@ export class MongoAdapter implements DatabaseAdapter {
       billTotal = roundMoney(billTotal + lineTotal);
 
       const normSku = norm.skuOrModel.trim().toUpperCase();
-      const normNameLower = norm.itemName.trim().toLowerCase();
-      const normCatLower = norm.category.trim().toLowerCase();
+      const normNameKey = normalizeStockMatchKey(norm.itemName);
+      const normCatKey = normalizeStockMatchKey(norm.category);
+      const incomingBrandKey = normalizeStockMatchKey(
+        (input.items[idx] as { brand?: string })?.brand,
+      );
+      const incomingBrandModel = buildBrandModelMatchKey(
+        incomingBrandKey,
+        norm.itemName,
+      );
 
       const catSlug = slugifyCategory(norm.category) || "general";
       const matchedCat = categories.find(
         (c) =>
           c.slug === catSlug ||
-          c.name.trim().toLowerCase() === normCatLower,
+          normalizeStockMatchKey(c.name) === normCatKey,
       );
 
-      const existingItem = activeItems.find(
-        (i) =>
-          (normSku && i.sku.toUpperCase() === normSku) ||
-          (i.name.trim().toLowerCase() === normNameLower &&
-            (!matchedCat || i.categoryId === matchedCat.id)) ||
-          (i.brand.trim() &&
-            `${i.brand.trim().toLowerCase()} ${i.name.trim().toLowerCase()}` === normNameLower),
-      );
+      const existingItem = activeItems.find((i) => {
+        if (normSku && i.sku.trim().toUpperCase() === normSku) return true;
+        const itemNameKey = normalizeStockMatchKey(i.name);
+        const itemBrandKey = normalizeStockMatchKey(i.brand);
+        const sameCatOrGeneral =
+          !matchedCat || normCatKey === "general" || i.categoryId === matchedCat.id;
+        if (itemNameKey === normNameKey && sameCatOrGeneral) {
+          if (!incomingBrandKey || itemBrandKey === incomingBrandKey) {
+            return true;
+          }
+        }
+        const itemBrandModel = buildBrandModelMatchKey(i.brand, i.name);
+        if (
+          itemBrandModel &&
+          itemBrandModel === incomingBrandModel &&
+          (sameCatOrGeneral || Boolean(itemBrandKey))
+        ) {
+          return true;
+        }
+        return false;
+      });
 
       if (existingItem) {
-        const oldVal = roundMoney(existingItem.qtyOnHand * existingItem.unitCostPrice);
+        const prevCost = existingItem.unitCostPrice;
+        const oldVal = roundMoney(existingItem.qtyOnHand * prevCost);
         const nextQty = existingItem.qtyOnHand + qty;
         const nextVal = roundMoney(nextQty * unitCost);
         const costDelta = roundMoney(nextVal - oldVal);
@@ -1431,6 +1629,11 @@ export class MongoAdapter implements DatabaseAdapter {
           },
         );
 
+        const rateNote =
+          prevCost !== unitCost
+            ? `Batch rate: ${unitCost} · Prev cost: ${prevCost}`
+            : `@ ${unitCost}`;
+
         runningInv = roundMoney(runningInv + costDelta);
         ledgerToInsert.push({
           id: newId("led"),
@@ -1449,8 +1652,8 @@ export class MongoAdapter implements DatabaseAdapter {
           receivableBalanceAfter: currentReceivable,
           reference: `BILL-${existingItem.sku}`,
           notes: supplierName
-            ? `Bill stock-in (+${qty} units) from ${supplierName}`
-            : `Bill stock-in (+${qty} units @ ${unitCost})`,
+            ? `Bill stock-in (+${qty} units · ${rateNote}) from ${supplierName}`
+            : `Bill stock-in (+${qty} units · ${rateNote})`,
           billDate,
           billBatchId,
           createdByUserId: input.userId,
@@ -2449,7 +2652,8 @@ export class MongoAdapter implements DatabaseAdapter {
     tenantId: string;
     userId: string;
     entryId: string;
-  }): Promise<{ auditLog: AuditLogEntry }> {
+    expectedType?: LedgerEntryType;
+  }): Promise<{ auditLog: AuditLogEntry; restoredQty?: number }> {
     const db = await this.getDb();
     const cleanTenantId = String(input.tenantId);
     const cleanEntryId = String(input.entryId);
@@ -2460,12 +2664,21 @@ export class MongoAdapter implements DatabaseAdapter {
     if (!entry) {
       throw new Error("Ledger entry not found in this workspace.");
     }
+    if (input.expectedType && entry.type !== input.expectedType) {
+      throw new Error(
+        input.expectedType === "SALE_DISPATCH"
+          ? "Sale record not found in this workspace."
+          : "Matching ledger entry type not found in this workspace.",
+      );
+    }
 
     const nowIso = new Date().toISOString();
+    let restoredQty = 0;
     if (entry.type === "SALE_DISPATCH" && entry.itemId && (entry.quantity ?? 0) > 0) {
+      restoredQty = entry.quantity ?? 0;
       await db.collection("items").updateOne(
         { tenantId: cleanTenantId, id: entry.itemId },
-        { $inc: { qtyOnHand: entry.quantity ?? 0 }, $set: { updatedAt: nowIso } },
+        { $inc: { qtyOnHand: restoredQty }, $set: { updatedAt: nowIso } },
       );
     } else if (
       (entry.type === "STOCK_IN" || entry.type === "OPENING_STOCK") &&
@@ -2504,6 +2717,11 @@ export class MongoAdapter implements DatabaseAdapter {
 
     await this.recalculateAndPersistMongoSnapshots(db, cleanTenantId);
 
+    const summary =
+      entry.type === "SALE_DISPATCH"
+        ? `Returned / Deleted Sale (${entry.reference}) · Restored +${restoredQty} units to ${entry.itemSku || entry.itemName || "inventory"}`
+        : `Deleted ${entry.type} (${entry.reference})`;
+
     const auditLog = await this.insertAuditLogMongo(db, {
       tenantId: cleanTenantId,
       userId: input.userId,
@@ -2511,7 +2729,7 @@ export class MongoAdapter implements DatabaseAdapter {
       targetType: entry.type === "SALE_DISPATCH" ? "sale_dispatch" : "ledger_entry",
       targetId: cleanEntryId,
       targetReference: entry.reference,
-      summary: `Deleted ${entry.type} (${entry.reference})`,
+      summary,
       oldValues: {
         type: entry.type,
         itemSku: entry.itemSku ?? null,
@@ -2522,10 +2740,10 @@ export class MongoAdapter implements DatabaseAdapter {
         receivableDelta: entry.receivableDelta,
         partyName: entry.partyName ?? "",
       },
-      newValues: {},
+      newValues: entry.type === "SALE_DISPATCH" ? { restoredQty } : {},
     });
 
-    return { auditLog };
+    return { auditLog, restoredQty };
   }
 
   async editWeeklySettlement(
@@ -2794,6 +3012,114 @@ export class MongoAdapter implements DatabaseAdapter {
       },
       nextActiveCycle,
       archivedPaymentsCount: payRes.modifiedCount,
+    };
+  }
+
+  async checkAuthLockout(
+    email: string,
+    ip: string,
+    nowMs: number = Date.now(),
+  ): Promise<AuthLockoutStatus> {
+    const db = await this.getDb();
+    const key = buildAuthLockoutKey(email, ip);
+    const record = await db
+      .collection<AuthLockoutRecord>("auth_lockouts")
+      .findOne({ key }, { projection: { _id: 0 } });
+    return evaluateLockoutState(record, nowMs);
+  }
+
+  async recordAuthFailure(
+    email: string,
+    ip: string,
+    nowMs: number = Date.now(),
+  ): Promise<AuthLockoutStatus> {
+    const db = await this.getDb();
+    const safeEmail = String(email || "").trim().toLowerCase();
+    const safeIp = String(ip || "").trim() || "127.0.0.1";
+    const key = buildAuthLockoutKey(safeEmail, safeIp);
+
+    const col = db.collection<AuthLockoutRecord>("auth_lockouts");
+    const existing = await col.findOne({ key }, { projection: { _id: 0 } });
+    const next = computeNextFailureLockout(existing, nowMs);
+
+    await col.updateOne(
+      { key },
+      {
+        $set: {
+          key,
+          email: safeEmail,
+          ip: safeIp,
+          failedAttempts: next.failedAttempts,
+          lockUntil: next.lockUntilDate,
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+      },
+      { upsert: true },
+    );
+
+    return next.status;
+  }
+
+  async clearAuthLockout(email: string, ip: string): Promise<void> {
+    const db = await this.getDb();
+    const safeEmail = String(email || "").trim().toLowerCase();
+    const safeIp = String(ip || "").trim() || "127.0.0.1";
+    const key = buildAuthLockoutKey(safeEmail, safeIp);
+
+    await db.collection<AuthLockoutRecord>("auth_lockouts").updateOne(
+      { key },
+      {
+        $set: {
+          failedAttempts: 0,
+          lockUntil: null,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      { upsert: false },
+    );
+  }
+
+  async resetTenantWorkspace(input: {
+    tenantId: string;
+    userId: string;
+    scope: WorkspaceResetScope;
+  }): Promise<{ scope: WorkspaceResetScope; clearedCollections: string[] }> {
+    const db = await this.getDb();
+    const cleanTenantId = String(input.tenantId);
+
+    const tenant = await this.findTenantById(cleanTenantId);
+    if (!tenant) {
+      throw new Error("Workspace tenant not found.");
+    }
+
+    if (input.scope === "stock_only") {
+      await db.collection("items").deleteMany({ tenantId: cleanTenantId });
+      return {
+        scope: "stock_only",
+        clearedCollections: ["items"],
+      };
+    }
+
+    // full_reset: strictly isolated by tenantId; NEVER touches users, tenants, or other tenants
+    const targetCollections = [
+      "items",
+      "ledger",
+      "suppliers",
+      "settlements",
+      "expenses",
+      "weekly_cycles",
+      "supplier_payments",
+      "audit_logs",
+    ];
+    await Promise.all(
+      targetCollections.map((col) =>
+        db.collection(col).deleteMany({ tenantId: cleanTenantId }),
+      ),
+    );
+
+    return {
+      scope: "full_reset",
+      clearedCollections: targetCollections,
     };
   }
 }

@@ -12,29 +12,19 @@ export default async function LoginPage() {
   }
 
   let storageMode = getStorageMode();
-  let demoTenants: Awaited<
-    ReturnType<Awaited<ReturnType<typeof getDb>>["listDemoTenants"]>
-  > = [];
 
   try {
     const db = await getDb();
     storageMode = db.mode;
-    const allowDemo =
-      process.env.NODE_ENV !== "production" ||
-      process.env.ENABLE_DEMO_LOGIN === "true";
-    if (allowDemo) {
-      demoTenants = await db.listDemoTenants();
-    }
   } catch {
-    demoTenants = [];
+    // Keep inferred storageMode fallback if DB check throws here
   }
 
   return (
     <LoginPageClient
       storageMode={storageMode}
-      demoTenants={demoTenants}
+      demoTenants={[]}
       initialMode="login"
     />
   );
 }
-

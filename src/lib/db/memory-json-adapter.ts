@@ -2,12 +2,14 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import {
+  buildBrandModelMatchKey,
   computeInventoryAssetValue,
   computeRestockValues,
   computeRunningReceivableBalance,
   computeSaleDispatch,
   computeWeeklyMetrics,
   getCurrentWeekLabel,
+  normalizeStockMatchKey,
   parseOptionalPrice,
   recalculateLedgerAndSettlementSnapshots,
   roundMoney,
@@ -33,17 +35,33 @@ import type {
   UpdateTenantProfileInput,
   UpsertSupplierBalanceInput,
 } from "@/lib/db/adapter";
+import { hashPassword, verifyAccountPassword } from "@/lib/auth";
+import {
+  buildAuthLockoutKey,
+  computeNextFailureLockout,
+  evaluateLockoutState,
+} from "@/lib/auth-lockout";
 import { computeUpdatedSupplierBalance, normalizeScannedItem } from "@/lib/bill-helpers";
-import { buildDemoSeedDataset, type SeedDataset } from "@/lib/db/seed";
+import {
+  buildDedicatedTestingTenantBundle,
+  buildDemoSeedDataset,
+  OWNER_DEFAULT_EMAIL,
+  OWNER_DEFAULT_PASSWORD,
+  TEST_SANDBOX_EMAIL,
+  TEST_SANDBOX_PASSWORD,
+  type SeedDataset,
+} from "@/lib/db/seed";
 import { BUSINESS_PRESETS, slugifyCategory } from "@/lib/presets";
 import { getMondayToSundayCycleBounds } from "@/lib/supplier-payment-helpers";
 import type {
   AuditActionType,
   AuditLogEntry,
   AuditTargetType,
+  AuthLockoutStatus,
   Category,
   InventoryItem,
   LedgerEntry,
+  LedgerEntryType,
   ShopExpense,
   SupplierAccount,
   SupplierPaymentEntry,
@@ -52,6 +70,7 @@ import type {
   User,
   WeeklyCycle,
   WeeklySettlement,
+  WorkspaceResetScope,
 } from "@/types/domain";
 
 function newId(prefix: string): string {
@@ -145,6 +164,7 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
           const parsed = JSON.parse(raw) as SeedDataset;
           if (Array.isArray(parsed.tenants) && Array.isArray(parsed.users)) {
             parsed.items = (parsed.items || []).map(normalizeLegacyItem);
+            this.ensureDedicatedAccountsMemory(parsed);
             this.data = parsed;
             return this.data;
           }
@@ -157,6 +177,61 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
     this.data = buildDemoSeedDataset();
     this.persist();
     return this.data;
+  }
+
+  private ensureDedicatedAccountsMemory(parsed: SeedDataset): void {
+    let changed = false;
+    const testUser = parsed.users.find(
+      (u) => u.email.trim().toLowerCase() === TEST_SANDBOX_EMAIL.toLowerCase(),
+    );
+    if (!testUser) {
+      const bundle = buildDedicatedTestingTenantBundle();
+      if (!parsed.tenants.some((t) => t.id === bundle.tenant.id)) {
+        parsed.tenants.push(bundle.tenant);
+        parsed.categories.push(...bundle.categories);
+        parsed.items.push(...bundle.items);
+        parsed.ledger.push(...bundle.ledger);
+      }
+      parsed.users.push(bundle.user);
+      changed = true;
+    } else if (
+      !testUser.passwordHash?.startsWith("$2") ||
+      !verifyAccountPassword(testUser, TEST_SANDBOX_PASSWORD)
+    ) {
+      testUser.passwordHash = hashPassword(TEST_SANDBOX_PASSWORD);
+      changed = true;
+    }
+
+    const ownerUserExisting = parsed.users.find(
+      (u) => u.email.trim().toLowerCase() === OWNER_DEFAULT_EMAIL.toLowerCase(),
+    );
+    if (!ownerUserExisting) {
+      const seed = buildDemoSeedDataset();
+      const ownerUser = seed.users.find(
+        (u) => u.email.trim().toLowerCase() === OWNER_DEFAULT_EMAIL.toLowerCase(),
+      );
+      const ownerTenant = ownerUser
+        ? seed.tenants.find((t) => t.id === ownerUser.tenantId)
+        : undefined;
+      if (ownerUser && ownerTenant) {
+        if (!parsed.tenants.some((t) => t.id === ownerTenant.id)) {
+          parsed.tenants.push(ownerTenant);
+        }
+        parsed.users.push(ownerUser);
+        changed = true;
+      }
+    } else if (
+      !ownerUserExisting.passwordHash?.startsWith("$2") ||
+      !verifyAccountPassword(ownerUserExisting, OWNER_DEFAULT_PASSWORD)
+    ) {
+      ownerUserExisting.passwordHash = hashPassword(OWNER_DEFAULT_PASSWORD);
+      changed = true;
+    }
+
+    if (changed) {
+      this.data = parsed;
+      this.persist();
+    }
   }
 
   private persist(): void {
@@ -187,6 +262,32 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
     return this.withLock(() => {
       const db = this.loadIfNeeded();
       return db.users.find((u) => u.tenantId === tenantId && u.id === userId) ?? null;
+    });
+  }
+
+  async findUserAuthRecord(params: {
+    tenantId: string;
+    userId?: string;
+    email?: string;
+  }): Promise<User | null> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (params.userId) {
+        const byId = db.users.find(
+          (u) => u.tenantId === params.tenantId && u.id === params.userId,
+        );
+        if (byId) return byId;
+      }
+      if (params.email) {
+        const norm = params.email.trim().toLowerCase();
+        const byEmail = db.users.find(
+          (u) =>
+            u.tenantId === params.tenantId &&
+            u.email.trim().toLowerCase() === norm,
+        );
+        if (byEmail) return byEmail;
+      }
+      return null;
     });
   }
 
@@ -558,13 +659,27 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
       const currentReceivable = computeRunningReceivableBalance(tenantLedger);
       const nowIso = new Date().toISOString();
 
-      const existingMatch = tenantItems.find(
-        (it) =>
-          (rawSku && !rawSku.endsWith("-") && it.sku.toUpperCase() === rawSku) ||
-          (it.categoryId === input.categoryId &&
-            it.name.trim().toLowerCase() === normName &&
-            it.brand.trim().toLowerCase() === normBrand),
-      );
+      const normNameKey = normalizeStockMatchKey(input.name);
+      const normBrandKey = normalizeStockMatchKey(input.brand);
+      const incomingBrandModel = buildBrandModelMatchKey(input.brand, input.name);
+
+      const existingMatch = tenantItems.find((it) => {
+        if (rawSku && !rawSku.endsWith("-") && it.sku.trim().toUpperCase() === rawSku) {
+          return true;
+        }
+        if (it.categoryId !== input.categoryId) return false;
+        const itName = normalizeStockMatchKey(it.name);
+        const itBrand = normalizeStockMatchKey(it.brand);
+        if (itName === normNameKey && itBrand === normBrandKey) return true;
+        if (
+          normBrandKey &&
+          itBrand === normBrandKey &&
+          buildBrandModelMatchKey(it.brand, it.name) === incomingBrandModel
+        ) {
+          return true;
+        }
+        return false;
+      });
 
       if (existingMatch) {
         if (input.qtyOnHand <= 0) {
@@ -572,10 +687,12 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
             `Matching SKU "${existingMatch.sku}" (${existingMatch.name}) already exists in your inventory.`,
           );
         }
+        const prevCost = existingMatch.unitCostPrice;
+        const incomingCost = roundMoney(input.unitCostPrice);
         const calc = computeRestockValues({
           item: existingMatch,
           addedQty: input.qtyOnHand,
-          unitCostPrice: input.unitCostPrice,
+          unitCostPrice: incomingCost,
           currentInventoryAssetValue: currentInvValue,
         });
         existingMatch.qtyOnHand = calc.newQtyOnHand;
@@ -591,13 +708,16 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
           itemName: existingMatch.name,
           itemBrand: existingMatch.brand,
           quantity: input.qtyOnHand,
-          unitCostPrice: roundMoney(input.unitCostPrice),
+          unitCostPrice: incomingCost,
           inventoryCostDelta: calc.costAddition,
           receivableDelta: 0,
           inventoryCostBalanceAfter: calc.newInventoryAssetValue,
           receivableBalanceAfter: currentReceivable,
           reference: `RST-${Date.now().toString().slice(-5)}`,
-          notes: "Merged quantity into matching existing SKU (duplicate prevented)",
+          notes:
+            prevCost !== incomingCost
+              ? `Merged +${input.qtyOnHand} units into ${existingMatch.sku} · Batch rate: ${incomingCost} (Prev cost: ${prevCost})`
+              : `Merged +${input.qtyOnHand} units into matching existing SKU (${existingMatch.sku})`,
           createdByUserId: input.userId,
           createdAt: nowIso,
         };
@@ -1232,29 +1352,48 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         billTotal = roundMoney(billTotal + lineTotal);
 
         const normSku = norm.skuOrModel.trim().toUpperCase();
-        const normNameLower = norm.itemName.trim().toLowerCase();
-        const normCatLower = norm.category.trim().toLowerCase();
+        const normNameKey = normalizeStockMatchKey(norm.itemName);
+        const normCatKey = normalizeStockMatchKey(norm.category);
+        const incomingBrandKey = normalizeStockMatchKey(
+          (input.items[idx] as { brand?: string })?.brand,
+        );
+        const incomingBrandModel = buildBrandModelMatchKey(
+          incomingBrandKey,
+          norm.itemName,
+        );
         const catSlug = slugifyCategory(norm.category) || "general";
         const matchedCat = db.categories.find(
           (c) =>
             c.tenantId === input.tenantId &&
-            (c.slug === catSlug || c.name.trim().toLowerCase() === normCatLower),
+            (c.slug === catSlug || normalizeStockMatchKey(c.name) === normCatKey),
         );
 
-        const existingItem = db.items.find(
-          (i) =>
-            i.tenantId === input.tenantId &&
-            !i.isDeleted &&
-            ((normSku && i.sku.toUpperCase() === normSku) ||
-              (i.name.trim().toLowerCase() === normNameLower &&
-                (!matchedCat || i.categoryId === matchedCat.id)) ||
-              (i.brand.trim() &&
-                `${i.brand.trim().toLowerCase()} ${i.name.trim().toLowerCase()}` ===
-                  normNameLower)),
-        );
+        const existingItem = db.items.find((i) => {
+          if (i.tenantId !== input.tenantId || i.isDeleted) return false;
+          if (normSku && i.sku.trim().toUpperCase() === normSku) return true;
+          const itemNameKey = normalizeStockMatchKey(i.name);
+          const itemBrandKey = normalizeStockMatchKey(i.brand);
+          const sameCatOrGeneral =
+            !matchedCat || normCatKey === "general" || i.categoryId === matchedCat.id;
+          if (itemNameKey === normNameKey && sameCatOrGeneral) {
+            if (!incomingBrandKey || itemBrandKey === incomingBrandKey) {
+              return true;
+            }
+          }
+          const itemBrandModel = buildBrandModelMatchKey(i.brand, i.name);
+          if (
+            itemBrandModel &&
+            itemBrandModel === incomingBrandModel &&
+            (sameCatOrGeneral || Boolean(itemBrandKey))
+          ) {
+            return true;
+          }
+          return false;
+        });
 
         if (existingItem) {
-          const oldVal = roundMoney(existingItem.qtyOnHand * existingItem.unitCostPrice);
+          const prevCost = existingItem.unitCostPrice;
+          const oldVal = roundMoney(existingItem.qtyOnHand * prevCost);
           const nextQty = existingItem.qtyOnHand + qty;
           const nextVal = roundMoney(nextQty * unitCost);
           const costDelta = roundMoney(nextVal - oldVal);
@@ -1263,6 +1402,11 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
           existingItem.unitCostPrice = unitCost;
           if (supplierName) existingItem.supplierRef = supplierName;
           existingItem.updatedAt = nowIso;
+
+          const rateNote =
+            prevCost !== unitCost
+              ? `Batch rate: ${unitCost} · Prev cost: ${prevCost}`
+              : `@ ${unitCost}`;
 
           runningInv = roundMoney(runningInv + costDelta);
           db.ledger.push({
@@ -1282,8 +1426,8 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
             receivableBalanceAfter: currentReceivable,
             reference: `BILL-${existingItem.sku}`,
             notes: supplierName
-              ? `Bill stock-in (+${qty} units) from ${supplierName}`
-              : `Bill stock-in (+${qty} units @ ${unitCost})`,
+              ? `Bill stock-in (+${qty} units · ${rateNote}) from ${supplierName}`
+              : `Bill stock-in (+${qty} units · ${rateNote})`,
             billDate,
             billBatchId,
             createdByUserId: input.userId,
@@ -2115,7 +2259,8 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
     tenantId: string;
     userId: string;
     entryId: string;
-  }): Promise<{ auditLog: AuditLogEntry }> {
+    expectedType?: LedgerEntryType;
+  }): Promise<{ auditLog: AuditLogEntry; restoredQty?: number }> {
     return this.withLock(() => {
       const db = this.loadIfNeeded();
       const idx = db.ledger.findIndex(
@@ -2125,14 +2270,23 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         throw new Error("Ledger entry not found in this workspace.");
       }
       const entry = db.ledger[idx];
+      if (input.expectedType && entry.type !== input.expectedType) {
+        throw new Error(
+          input.expectedType === "SALE_DISPATCH"
+            ? "Sale record not found in this workspace."
+            : "Matching ledger entry type not found in this workspace.",
+        );
+      }
       const nowIso = new Date().toISOString();
+      let restoredQty = 0;
 
       if (entry.type === "SALE_DISPATCH" && entry.itemId && (entry.quantity ?? 0) > 0) {
+        restoredQty = entry.quantity ?? 0;
         const item = db.items.find(
           (i) => i.tenantId === input.tenantId && i.id === entry.itemId,
         );
         if (item) {
-          item.qtyOnHand += entry.quantity ?? 0;
+          item.qtyOnHand += restoredQty;
           item.updatedAt = nowIso;
         }
       } else if (
@@ -2168,6 +2322,11 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
       db.ledger.splice(idx, 1);
       this.recalculateTenantSnapshotsMemory(db, input.tenantId);
 
+      const summary =
+        entry.type === "SALE_DISPATCH"
+          ? `Returned / Deleted Sale (${entry.reference}) · Restored +${restoredQty} units to ${entry.itemSku || entry.itemName || "inventory"}`
+          : `Deleted ${entry.type} (${entry.reference})`;
+
       const auditLog = this.pushAuditLogMemory(db, {
         tenantId: input.tenantId,
         userId: input.userId,
@@ -2175,7 +2334,7 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         targetType: entry.type === "SALE_DISPATCH" ? "sale_dispatch" : "ledger_entry",
         targetId: input.entryId,
         targetReference: entry.reference,
-        summary: `Deleted ${entry.type} (${entry.reference})`,
+        summary,
         oldValues: {
           type: entry.type,
           itemSku: entry.itemSku ?? null,
@@ -2186,11 +2345,11 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
           receivableDelta: entry.receivableDelta,
           partyName: entry.partyName ?? "",
         },
-        newValues: {},
+        newValues: entry.type === "SALE_DISPATCH" ? { restoredQty } : {},
       });
 
       this.persist();
-      return { auditLog };
+      return { auditLog, restoredQty };
     });
   }
 
@@ -2409,6 +2568,123 @@ export class MemoryJsonAdapter implements DatabaseAdapter {
         archivedCycle: { ...cycle },
         nextActiveCycle: { ...nextActiveCycle },
         archivedPaymentsCount,
+      };
+    });
+  }
+
+  async checkAuthLockout(
+    email: string,
+    ip: string,
+    nowMs: number = Date.now(),
+  ): Promise<AuthLockoutStatus> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.authLockouts) db.authLockouts = [];
+      const key = buildAuthLockoutKey(email, ip);
+      const record = db.authLockouts.find((r) => r.key === key);
+      return evaluateLockoutState(record, nowMs);
+    });
+  }
+
+  async recordAuthFailure(
+    email: string,
+    ip: string,
+    nowMs: number = Date.now(),
+  ): Promise<AuthLockoutStatus> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.authLockouts) db.authLockouts = [];
+      const safeEmail = String(email || "").trim().toLowerCase();
+      const safeIp = String(ip || "").trim() || "127.0.0.1";
+      const key = buildAuthLockoutKey(safeEmail, safeIp);
+
+      const idx = db.authLockouts.findIndex((r) => r.key === key);
+      const existing = idx >= 0 ? db.authLockouts[idx] : null;
+      const next = computeNextFailureLockout(existing, nowMs);
+
+      const updated = {
+        key,
+        email: safeEmail,
+        ip: safeIp,
+        failedAttempts: next.failedAttempts,
+        lockUntil: next.lockUntilDate ? next.lockUntilDate.toISOString() : null,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+      if (idx >= 0) {
+        db.authLockouts[idx] = updated;
+      } else {
+        db.authLockouts.push(updated);
+      }
+
+      this.persist();
+      return next.status;
+    });
+  }
+
+  async clearAuthLockout(email: string, ip: string): Promise<void> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      if (!db.authLockouts) return;
+      const key = buildAuthLockoutKey(email, ip);
+      const record = db.authLockouts.find((r) => r.key === key);
+      if (record) {
+        record.failedAttempts = 0;
+        record.lockUntil = null;
+        record.updatedAt = new Date().toISOString();
+        this.persist();
+      }
+    });
+  }
+
+  async resetTenantWorkspace(input: {
+    tenantId: string;
+    userId: string;
+    scope: WorkspaceResetScope;
+  }): Promise<{ scope: WorkspaceResetScope; clearedCollections: string[] }> {
+    return this.withLock(() => {
+      const db = this.loadIfNeeded();
+      const cleanTenantId = String(input.tenantId);
+
+      const tenantExists = db.tenants.some((t) => t.id === cleanTenantId);
+      if (!tenantExists) {
+        throw new Error("Workspace tenant not found.");
+      }
+
+      if (input.scope === "stock_only") {
+        db.items = db.items.filter((i) => i.tenantId !== cleanTenantId);
+        this.persist();
+        return {
+          scope: "stock_only",
+          clearedCollections: ["items"],
+        };
+      }
+
+      db.items = db.items.filter((i) => i.tenantId !== cleanTenantId);
+      db.ledger = db.ledger.filter((l) => l.tenantId !== cleanTenantId);
+      db.suppliers = (db.suppliers || []).filter((s) => s.tenantId !== cleanTenantId);
+      db.settlements = db.settlements.filter((s) => s.tenantId !== cleanTenantId);
+      db.expenses = (db.expenses || []).filter((e) => e.tenantId !== cleanTenantId);
+      db.weeklyCycles = (db.weeklyCycles || []).filter(
+        (c) => c.tenantId !== cleanTenantId,
+      );
+      db.supplierPayments = (db.supplierPayments || []).filter(
+        (p) => p.tenantId !== cleanTenantId,
+      );
+      db.auditLogs = (db.auditLogs || []).filter((a) => a.tenantId !== cleanTenantId);
+
+      this.persist();
+      return {
+        scope: "full_reset",
+        clearedCollections: [
+          "items",
+          "ledger",
+          "suppliers",
+          "settlements",
+          "expenses",
+          "weekly_cycles",
+          "supplier_payments",
+          "audit_logs",
+        ],
       };
     });
   }

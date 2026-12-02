@@ -9,10 +9,6 @@ export default async function HomePage() {
 
   try {
     const db = await getDb();
-    const allowDemoAccounts =
-      process.env.NODE_ENV !== "production" ||
-      process.env.ENABLE_DEMO_LOGIN === "true";
-    const demoTenants = allowDemoAccounts ? await db.listDemoTenants() : [];
     const session = await getSessionFromCookies();
 
     const initialOverview = session
@@ -23,7 +19,7 @@ export default async function HomePage() {
       <AliEmsApp
         initialOverview={initialOverview}
         storageMode={storageMode}
-        demoTenants={demoTenants}
+        demoTenants={[]}
       />
     );
   } catch (err) {

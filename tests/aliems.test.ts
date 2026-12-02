@@ -1,13 +1,16 @@
 import { NextRequest } from "next/server";
-import { describe, expect, it } from "vitest";
-import { parseOptionalPrice } from "@/lib/accounting";
+import { describe, expect, it, vi } from "vitest";
+import { POST as loginPost } from "@/app/api/auth/login/route";
+import { POST as registerPost } from "@/app/api/auth/register/route";
+import { POST as workspaceResetPost } from "@/app/api/workspace/reset/route";
+import { normalizeStockMatchKey, parseOptionalPrice } from "@/lib/accounting";
 import {
   callGeminiWithRetry,
   getGeminiModelPriorityList,
   parseUploadedBillDocument,
 } from "@/lib/ai/gemini-client";
 import { requireRole } from "@/lib/api-helpers";
-import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from "@/lib/auth";
+import { hashPassword, signSessionToken, verifyAccountPassword, verifyPassword, verifySessionToken } from "@/lib/auth";
 import { verifySessionTokenEdge } from "@/lib/auth-edge";
 import { buildSampleScannedBill, computeUpdatedSupplierBalance } from "@/lib/bill-helpers";
 import { buildWeeklyCashFlowReport } from "@/lib/cashflow-ledger";
@@ -20,6 +23,7 @@ import {
 import { buildSupplierPaymentPdfDoc } from "@/lib/pdf/supplier-payment-pdf";
 import { buildWeeklyCashFlowPdfDoc } from "@/lib/pdf/weekly-cashflow-ledger";
 import { buildSupplierPaymentReport } from "@/lib/supplier-payment-helpers";
+import { formatCountdownMmSs } from "@/lib/use-lockout-countdown";
 import {
   computeQuickSalePreview,
   findBestInventoryMatch,
@@ -49,7 +53,25 @@ import {
   quickCommandSchema,
   saleDispatchSchema,
   updateSupplierPaymentSchema,
+  workspaceResetSchema,
 } from "@/lib/validation";
+
+const mockCookieJar = new Map<string, string>();
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => {
+      const value = mockCookieJar.get(name);
+      return value !== undefined ? { name, value } : undefined;
+    },
+    set: (name: string, value: string, opts?: { maxAge?: number }) => {
+      if (opts?.maxAge === 0 || value === "") {
+        mockCookieJar.delete(name);
+      } else {
+        mockCookieJar.set(name, value);
+      }
+    },
+  }),
+}));
 
 describe("AliEMS Multi-Tenant Isolation, Onboarding, CRUD & Accounting", () => {
   it("provisions dynamic categories based on business type and isolates tenant partitions", async () => {
@@ -2197,5 +2219,469 @@ describe("Security Hardening: Bcrypt, Edge JWT, RBAC, Zod Validation, XSS & Rate
     expect(ovA!.items.find((i) => i.id === sku2.item.id)?.qtyOnHand).toBe(5);
     expect(ovA!.metrics.runningReceivableBalance).toBe(0);
     expect(ovA!.auditLogs!.filter((a) => a.action === "DELETE").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("auto-restocks returned/deleted sales, smart-merges same-model stock across costs, locks /api/auth/register, and isolates Abdullah + test@test.com", async () => {
+    const db = new MemoryJsonAdapter();
+    await db.ensureSeeded();
+
+    // 1. Verify Public Registration is blocked (403) and two dedicated accounts are isolated
+    const regRes = await registerPost();
+    expect(regRes.status).toBe(403);
+    const regJson = (await regRes.json()) as { error?: string };
+    expect(regJson.error).toMatch(/disabled/i);
+
+    const ownerMixed = await db.findUserByEmail("Abdullah@shop.com");
+    const ownerLower = await db.findUserByEmail("abdullah@shop.com");
+    const testUser = await db.findUserByEmail("test@test.com");
+
+    expect(ownerMixed).not.toBeNull();
+    expect(ownerLower?.id).toBe(ownerMixed?.id);
+    expect(verifyPassword("5888359902", ownerMixed!.passwordHash)).toBe(true);
+    expect(testUser).not.toBeNull();
+    expect(verifyPassword("test123@", testUser!.passwordHash)).toBe(true);
+    expect(testUser!.tenantId).not.toBe(ownerMixed!.tenantId);
+
+    // 2. Smart Same-Model Stock Merging (spacing/case insensitive + different unit cost)
+    const ownerOverviewBefore = await db.getTenantOverview(
+      ownerMixed!.tenantId,
+      ownerMixed!.id,
+    );
+    const catId = ownerOverviewBefore!.categories[0].id;
+    const itemCountBefore = ownerOverviewBefore!.items.filter((i) => !i.isDeleted).length;
+
+    const firstBatch = await db.createInventoryItem({
+      tenantId: ownerMixed!.tenantId,
+      userId: ownerMixed!.id,
+      categoryId: catId,
+      sku: "APP-PAK-56",
+      name: "Deluxe Ceiling Fan 56",
+      brand: "Pak Fan",
+      unitCostPrice: 6000,
+      targetSalePrice: 8200,
+      qtyOnHand: 5,
+      reorderLevel: 2,
+    });
+    expect(normalizeStockMatchKey("  Pak   Fan  ")).toBe("pak fan");
+
+    // Second manual entry with messy casing/spaces and different purchase rate merges without duplicating row
+    const mergedBatch = await db.createInventoryItem({
+      tenantId: ownerMixed!.tenantId,
+      userId: ownerMixed!.id,
+      categoryId: catId,
+      sku: "APP-CUSTOM-NEW",
+      name: "deluxe   ceiling fan 56",
+      brand: "  pak   fan ",
+      unitCostPrice: 7000,
+      qtyOnHand: 5,
+      reorderLevel: 2,
+    });
+    expect(mergedBatch.item.id).toBe(firstBatch.item.id);
+    expect(mergedBatch.item.qtyOnHand).toBe(10);
+    expect(mergedBatch.item.unitCostPrice).toBe(6500);
+    expect(mergedBatch.ledgerEntry?.notes).toContain("Batch rate: 7000");
+    expect(mergedBatch.ledgerEntry?.notes).toContain("Prev cost: 6000");
+
+    // AI bill commit matching Brand + Model merges into same item even with new cost rate
+    const billRes = await db.commitScannedBill({
+      tenantId: ownerMixed!.tenantId,
+      userId: ownerMixed!.id,
+      supplierName: "Pak Fan Distributors",
+      items: [
+        {
+          id: "row-1",
+          itemName: "Pak Fan Deluxe Ceiling Fan 56",
+          skuOrModel: "DIFFERENT-SKU",
+          category: ownerOverviewBefore!.categories[0].name,
+          quantity: 2,
+          unitCost: 7500,
+          lineTotal: 15000,
+        },
+      ],
+    });
+    expect(billRes.updatedCount).toBe(1);
+    expect(billRes.addedCount).toBe(0);
+
+    let ovAfterMerge = await db.getTenantOverview(ownerMixed!.tenantId, ownerMixed!.id);
+    const activeItemsAfterMerge = ovAfterMerge!.items.filter((i) => !i.isDeleted);
+    expect(activeItemsAfterMerge.length).toBe(itemCountBefore + 1);
+    expect(activeItemsAfterMerge.find((i) => i.id === firstBatch.item.id)?.qtyOnHand).toBe(
+      12,
+    );
+
+    // 3. Customer Sale Return / Delete -> Atomic Restock & Sales / Cash / Receivable Reversal
+    const preSaleReceivable = ovAfterMerge!.metrics.runningReceivableBalance;
+    const preCash = computeCashBalanceSummary({
+      ledger: ovAfterMerge!.ledger,
+      expenses: ovAfterMerge!.expenses ?? [],
+      period: "today",
+    });
+
+    const saleOut = await db.recordSaleDispatch({
+      tenantId: testUser!.tenantId,
+      userId: testUser!.id,
+      itemId: (await db.getTenantOverview(testUser!.tenantId, testUser!.id))!.items[0].id,
+      quantity: 3,
+      unitSalePrice: 12000,
+      customerName: "Return Test Buyer",
+      reference: "INV-RET-01",
+    });
+
+    const testItemId = saleOut.item.id;
+    const qtyBeforeReturn = saleOut.item.qtyOnHand;
+    const testOvMidSale = await db.getTenantOverview(testUser!.tenantId, testUser!.id);
+    expect(
+      computeCashBalanceSummary({
+        ledger: testOvMidSale!.ledger,
+        expenses: testOvMidSale!.expenses ?? [],
+        period: "today",
+      }).totalSales,
+    ).toBe(36000);
+
+    // expectedType guard rejects non-sale deletions on the sale endpoint contract
+    await expect(
+      db.deleteLedgerEntry({
+        tenantId: testUser!.tenantId,
+        userId: testUser!.id,
+        entryId: (await db.getTenantOverview(testUser!.tenantId, testUser!.id))!.ledger.find(
+          (l) => l.type !== "SALE_DISPATCH",
+        )!.id,
+        expectedType: "SALE_DISPATCH",
+      }),
+    ).rejects.toThrow(/sale record not found/i);
+
+    const returned = await db.deleteLedgerEntry({
+      tenantId: testUser!.tenantId,
+      userId: testUser!.id,
+      entryId: saleOut.ledgerEntry.id,
+      expectedType: "SALE_DISPATCH",
+    });
+    expect(returned.restoredQty).toBe(3);
+    expect(returned.auditLog.summary).toContain("Restored +3 units");
+
+    const testOvAfterReturn = await db.getTenantOverview(testUser!.tenantId, testUser!.id);
+    expect(testOvAfterReturn!.items.find((i) => i.id === testItemId)?.qtyOnHand).toBe(
+      qtyBeforeReturn + 3,
+    );
+    expect(testOvAfterReturn!.metrics.runningReceivableBalance).toBe(0);
+    const testCashAfterReturn = computeCashBalanceSummary({
+      ledger: testOvAfterReturn!.ledger,
+      expenses: testOvAfterReturn!.expenses ?? [],
+      period: "today",
+    });
+    expect(testCashAfterReturn.totalSales).toBe(0);
+    expect(testCashAfterReturn.remainingCash).toBe(0);
+
+    // Verify Owner tenant untouched by testing sandbox operations
+    ovAfterMerge = await db.getTenantOverview(ownerMixed!.tenantId, ownerMixed!.id);
+    expect(ovAfterMerge!.metrics.runningReceivableBalance).toBe(preSaleReceivable);
+    expect(
+      computeCashBalanceSummary({
+        ledger: ovAfterMerge!.ledger,
+        expenses: ovAfterMerge!.expenses ?? [],
+        period: "today",
+      }).totalSales,
+    ).toBe(preCash.totalSales);
+  });
+
+  it("enforces 3-attempt 5-minute lockout across login and workspace reset, resets failedAttempts after expiry, and isolates tenant workspace resets", async () => {
+    const prevMongoUri = process.env.MONGODB_URI;
+    const prevAdapter = (globalThis as Record<string, unknown>).__aliemsDbAdapter;
+    const prevAdapterKey = (globalThis as Record<string, unknown>).__aliemsDbAdapterKey;
+
+    expect(formatCountdownMmSs(298)).toBe("04:58");
+    expect(formatCountdownMmSs(0)).toBe("00:00");
+    expect(
+      workspaceResetSchema.safeParse({ password: "abc", resetScope: "full_reset" }).success,
+    ).toBe(true);
+    expect(
+      workspaceResetSchema.safeParse({ password: "abc", resetScope: "drop_all" }).success,
+    ).toBe(false);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-02T12:00:00.000Z"));
+    mockCookieJar.clear();
+
+    try {
+      process.env.MONGODB_URI = "";
+      const memDb = new MemoryJsonAdapter();
+      await memDb.ensureSeeded();
+      (globalThis as Record<string, unknown>).__aliemsDbAdapter = memDb;
+      (globalThis as Record<string, unknown>).__aliemsDbAdapterKey = "fallback";
+
+      const makeLoginReq = (email: string, password: string) =>
+        new Request("http://localhost/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.99" },
+          body: JSON.stringify({ email, password }),
+        });
+
+      // 1. 1st and 2nd failed passwords return 401 with remaining attempts
+      const fail1 = await loginPost(makeLoginReq("Abdullah@shop.com", "wrong-1"));
+      expect(fail1.status).toBe(401);
+      const fail1Json = (await fail1.json()) as { error: string; remainingAttempts: number };
+      expect(fail1Json.remainingAttempts).toBe(2);
+      expect(fail1Json.error).toMatch(/2 attempts remaining/i);
+
+      const fail2 = await loginPost(makeLoginReq("abdullah@shop.com", "wrong-2"));
+      expect(fail2.status).toBe(401);
+      const fail2Json = (await fail2.json()) as { error: string; remainingAttempts: number };
+      expect(fail2Json.remainingAttempts).toBe(1);
+      expect(fail2Json.error).toMatch(/1 attempt remaining/i);
+
+      // 2. 3rd failed password locks for 5 minutes (429 + lockUntil + retryAfterSeconds)
+      const fail3 = await loginPost(makeLoginReq("abdullah@shop.com", "wrong-3"));
+      expect(fail3.status).toBe(429);
+      const fail3Json = (await fail3.json()) as {
+        error: string;
+        lockUntil: string;
+        retryAfterSeconds: number;
+      };
+      expect(fail3Json.retryAfterSeconds).toBe(300);
+      expect(new Date(fail3Json.lockUntil).getTime()).toBe(Date.now() + 5 * 60 * 1000);
+
+      // Correct password MUST still fail with 429 while lock is active
+      const blockedCorrect = await loginPost(makeLoginReq("Abdullah@shop.com", "5888359902"));
+      expect(blockedCorrect.status).toBe(429);
+      expect(mockCookieJar.size).toBe(0);
+
+      // 3. Advance clock past 5 minutes -> valid login succeeds and resets failedAttempts to 0
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+      const validOwnerLogin = await loginPost(makeLoginReq("Abdullah@shop.com", "5888359902"));
+      expect(validOwnerLogin.status).toBe(200);
+      expect(mockCookieJar.size).toBe(1);
+
+      const ownerLockAfterValid = await memDb.checkAuthLockout("abdullah@shop.com", "10.0.0.99");
+      expect(ownerLockAfterValid.locked).toBe(false);
+      expect(ownerLockAfterValid.failedAttempts).toBe(0);
+      expect(ownerLockAfterValid.lockUntil).toBeNull();
+
+      // Snapshot Owner tenant data before testing Workspace Reset on isolated test@test.com
+      const ownerUser = await memDb.findUserByEmail("abdullah@shop.com");
+      const ownerBefore = await memDb.getTenantOverview(ownerUser!.tenantId, ownerUser!.id);
+      const ownerItemCountBefore = ownerBefore!.items.length;
+      const ownerLedgerCountBefore = ownerBefore!.ledger.length;
+
+      // Sign in as isolated testing user (test@test.com / test123@) and populate data
+      mockCookieJar.clear();
+      const testLoginRes = await loginPost(makeLoginReq("test@test.com", "test123@"));
+      expect(testLoginRes.status).toBe(200);
+      const testUser = await memDb.findUserByEmail("test@test.com");
+      let testOv = await memDb.getTenantOverview(testUser!.tenantId, testUser!.id);
+
+      await memDb.recordSaleDispatch({
+        tenantId: testUser!.tenantId,
+        userId: testUser!.id,
+        itemId: testOv!.items[0].id,
+        quantity: 1,
+        unitSalePrice: 15000,
+        customerName: "Reset Test Buyer",
+      });
+      await memDb.createExpense({
+        tenantId: testUser!.tenantId,
+        userId: testUser!.id,
+        title: "Reset Test Tea",
+        category: "Tea & Food",
+        amount: 500,
+        expenseDate: "2026-12-02",
+        paymentMode: "Cash",
+        source: "Manual",
+      });
+      await memDb.upsertSupplierBalance({
+        tenantId: testUser!.tenantId,
+        userId: testUser!.id,
+        supplierName: "Reset Test Supplier",
+        oldBalance: 10000,
+        currentBillAmount: 5000,
+      });
+
+      const makeResetReq = (password: string, resetScope: "stock_only" | "full_reset") =>
+        new Request("http://localhost/api/workspace/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.99" },
+          body: JSON.stringify({ password, resetScope }),
+        });
+
+      // 4. Lockout guard applies to POST /api/workspace/reset as well
+      const rFail1 = await workspaceResetPost(makeResetReq("bad-1", "stock_only"));
+      expect(rFail1.status).toBe(401);
+      expect(((await rFail1.json()) as { remainingAttempts: number }).remainingAttempts).toBe(2);
+
+      const rFail2 = await workspaceResetPost(makeResetReq("bad-2", "stock_only"));
+      expect(rFail2.status).toBe(401);
+      expect(((await rFail2.json()) as { remainingAttempts: number }).remainingAttempts).toBe(1);
+
+      const rFail3 = await workspaceResetPost(makeResetReq("bad-3", "stock_only"));
+      expect(rFail3.status).toBe(429);
+      expect(((await rFail3.json()) as { retryAfterSeconds: number }).retryAfterSeconds).toBe(300);
+
+      // Even correct password is blocked while reset lockout is active (no items deleted!)
+      const rBlocked = await workspaceResetPost(makeResetReq("test123@", "full_reset"));
+      expect(rBlocked.status).toBe(429);
+      testOv = await memDb.getTenantOverview(testUser!.tenantId, testUser!.id);
+      expect(testOv!.items.length).toBeGreaterThan(0);
+
+      // Expire reset lock and perform stock_only reset
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+      const stockOnlyRes = await workspaceResetPost(makeResetReq("test123@", "stock_only"));
+      expect(stockOnlyRes.status).toBe(200);
+      const stockOnlyJson = (await stockOnlyRes.json()) as {
+        ok: boolean;
+        scope: string;
+        overview: NonNullable<typeof testOv>;
+      };
+      expect(stockOnlyJson.ok).toBe(true);
+      expect(stockOnlyJson.scope).toBe("stock_only");
+      expect(stockOnlyJson.overview.items).toHaveLength(0);
+      expect(stockOnlyJson.overview.metrics.inventoryAssetValue).toBe(0);
+      // Sales, expenses, and supplier balances MUST stay intact on stock_only
+      expect(stockOnlyJson.overview.ledger.some((l) => l.type === "SALE_DISPATCH")).toBe(true);
+      expect(stockOnlyJson.overview.expenses).toHaveLength(1);
+      expect(stockOnlyJson.overview.suppliers).toHaveLength(1);
+
+      // Lock counter reset to 0 after valid reset
+      const testLockCleared = await memDb.checkAuthLockout("test@test.com", "10.0.0.99");
+      expect(testLockCleared.failedAttempts).toBe(0);
+      expect(testLockCleared.lockUntil).toBeNull();
+
+      // 5. Perform full_reset -> clears everything to PKR 0 while preserving login & Owner tenant
+      const fullResetRes = await workspaceResetPost(makeResetReq("test123@", "full_reset"));
+      expect(fullResetRes.status).toBe(200);
+      const fullResetJson = (await fullResetRes.json()) as {
+        ok: boolean;
+        scope: string;
+        overview: NonNullable<typeof testOv>;
+      };
+      expect(fullResetJson.overview.items).toHaveLength(0);
+      expect(fullResetJson.overview.ledger).toHaveLength(0);
+      expect(fullResetJson.overview.expenses).toHaveLength(0);
+      expect(fullResetJson.overview.suppliers).toHaveLength(0);
+      expect(fullResetJson.overview.settlements).toHaveLength(0);
+      expect(fullResetJson.overview.metrics.inventoryAssetValue).toBe(0);
+      expect(fullResetJson.overview.metrics.runningReceivableBalance).toBe(0);
+      expect(fullResetJson.overview.metrics.totalSupplierPayable).toBe(0);
+      expect(
+        computeCashBalanceSummary({
+          ledger: fullResetJson.overview.ledger,
+          expenses: fullResetJson.overview.expenses,
+          period: "today",
+        }).remainingCash,
+      ).toBe(0);
+
+      // User account remains intact and can still authenticate
+      const persistedTestUser = await memDb.findUserByEmail("test@test.com");
+      expect(persistedTestUser).not.toBeNull();
+      expect(verifyPassword("test123@", persistedTestUser!.passwordHash)).toBe(true);
+
+      // Owner tenant (Abdullah@shop.com) MUST remain 100% untouched
+      const ownerAfter = await memDb.getTenantOverview(ownerUser!.tenantId, ownerUser!.id);
+      expect(ownerAfter!.items.length).toBe(ownerItemCountBefore);
+      expect(ownerAfter!.ledger.length).toBe(ownerLedgerCountBefore);
+    } finally {
+      vi.useRealTimers();
+      mockCookieJar.clear();
+      process.env.MONGODB_URI = prevMongoUri;
+      (globalThis as Record<string, unknown>).__aliemsDbAdapter = prevAdapter;
+      (globalThis as Record<string, unknown>).__aliemsDbAdapterKey = prevAdapterKey;
+    }
+  });
+
+  it("verifies Abdullah@shop.com with 5888359902 consistently across Login and Workspace Reset even when findUserById omits passwordHash", async () => {
+    const prevMongoUri = process.env.MONGODB_URI;
+    const prevAdapter = (globalThis as Record<string, unknown>).__aliemsDbAdapter;
+    const prevAdapterKey = (globalThis as Record<string, unknown>).__aliemsDbAdapterKey;
+
+    mockCookieJar.clear();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-02T14:00:00.000Z"));
+
+    try {
+      process.env.MONGODB_URI = "";
+      const memDb = new MemoryJsonAdapter();
+      await memDb.ensureSeeded();
+
+      // Mirror MongoDB findUserById projection behavior ({ _id: 0, passwordHash: 0 })
+      const origFindById = memDb.findUserById.bind(memDb);
+      vi.spyOn(memDb, "findUserById").mockImplementation(async (tenantId, userId) => {
+        const user = await origFindById(tenantId, userId);
+        if (!user) return null;
+        return { ...user, passwordHash: "" };
+      });
+
+      (globalThis as Record<string, unknown>).__aliemsDbAdapter = memDb;
+      (globalThis as Record<string, unknown>).__aliemsDbAdapterKey = "fallback";
+
+      // Direct check on shared verifyAccountPassword helper
+      const seededOwner = await memDb.findUserByEmail("Abdullah@shop.com");
+      expect(seededOwner).not.toBeNull();
+      expect(seededOwner!.passwordHash.startsWith("$2")).toBe(true);
+      expect(verifyAccountPassword(seededOwner, "5888359902")).toBe(true);
+      expect(verifyAccountPassword({ password: hashPassword("5888359902") }, "5888359902")).toBe(
+        true,
+      );
+
+      // 1. Login with Abdullah@shop.com + 5888359902 succeeds cleanly
+      const loginRes = await loginPost(
+        new Request("http://localhost/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.77" },
+          body: JSON.stringify({ email: "Abdullah@shop.com", password: "5888359902" }),
+        }),
+      );
+      expect(loginRes.status).toBe(200);
+      expect(mockCookieJar.size).toBe(1);
+
+      const makeOwnerResetReq = (password: string, resetScope: "stock_only" | "full_reset") =>
+        new Request("http://localhost/api/workspace/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.77" },
+          body: JSON.stringify({ password, resetScope }),
+        });
+
+      // 2. Same session calling POST /api/workspace/reset with 5888359902 passes verification & resets stock_only
+      const resetOk = await workspaceResetPost(makeOwnerResetReq("5888359902", "stock_only"));
+      expect(resetOk.status).toBe(200);
+      const resetOkJson = (await resetOk.json()) as {
+        ok: boolean;
+        scope: string;
+        overview: { items: unknown[]; ledger: unknown[] };
+      };
+      expect(resetOkJson.ok).toBe(true);
+      expect(resetOkJson.scope).toBe("stock_only");
+      expect(resetOkJson.overview.items).toHaveLength(0);
+      expect(resetOkJson.overview.ledger.length).toBeGreaterThan(0);
+
+      // 3. Wrong passwords still return 401 with remaining attempts and lock on 3rd failure
+      const bad1 = await workspaceResetPost(makeOwnerResetReq("wrong-1", "full_reset"));
+      expect(bad1.status).toBe(401);
+      expect(((await bad1.json()) as { remainingAttempts: number }).remainingAttempts).toBe(2);
+
+      const bad2 = await workspaceResetPost(makeOwnerResetReq("wrong-2", "full_reset"));
+      expect(bad2.status).toBe(401);
+      expect(((await bad2.json()) as { remainingAttempts: number }).remainingAttempts).toBe(1);
+
+      const bad3 = await workspaceResetPost(makeOwnerResetReq("wrong-3", "full_reset"));
+      expect(bad3.status).toBe(429);
+      expect(((await bad3.json()) as { retryAfterSeconds: number }).retryAfterSeconds).toBe(300);
+
+      // Even 5888359902 is blocked while locked for 5 minutes
+      const blockedRight = await workspaceResetPost(makeOwnerResetReq("5888359902", "full_reset"));
+      expect(blockedRight.status).toBe(429);
+
+      // After 5 minutes expire, 5888359902 resets workspace & clears lockout
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+      const fullReset = await workspaceResetPost(makeOwnerResetReq("5888359902", "full_reset"));
+      expect(fullReset.status).toBe(200);
+      const lockState = await memDb.checkAuthLockout("abdullah@shop.com", "10.0.0.77");
+      expect(lockState.failedAttempts).toBe(0);
+      expect(lockState.lockUntil).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      mockCookieJar.clear();
+      process.env.MONGODB_URI = prevMongoUri;
+      (globalThis as Record<string, unknown>).__aliemsDbAdapter = prevAdapter;
+      (globalThis as Record<string, unknown>).__aliemsDbAdapterKey = prevAdapterKey;
+    }
   });
 });

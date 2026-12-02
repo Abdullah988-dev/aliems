@@ -1,5 +1,6 @@
 import type {
   AuditLogEntry,
+  AuthLockoutStatus,
   BusinessType,
   Category,
   ExpenseCategory,
@@ -7,6 +8,7 @@ import type {
   ExpenseSource,
   InventoryItem,
   LedgerEntry,
+  LedgerEntryType,
   ScannedBillItem,
   ShopExpense,
   SupplierAccount,
@@ -17,6 +19,7 @@ import type {
   User,
   WeeklyCycle,
   WeeklySettlement,
+  WorkspaceResetScope,
 } from "@/types/domain";
 
 export type StorageMode = "mongodb" | "fallback";
@@ -223,6 +226,11 @@ export interface DatabaseAdapter {
 
   findUserByEmail(email: string): Promise<User | null>;
   findUserById(tenantId: string, userId: string): Promise<User | null>;
+  findUserAuthRecord(params: {
+    tenantId: string;
+    userId?: string;
+    email?: string;
+  }): Promise<User | null>;
   findTenantById(tenantId: string): Promise<Tenant | null>;
   listDemoTenants(): Promise<
     Array<{
@@ -316,7 +324,8 @@ export interface DatabaseAdapter {
     tenantId: string;
     userId: string;
     entryId: string;
-  }): Promise<{ auditLog: AuditLogEntry }>;
+    expectedType?: LedgerEntryType;
+  }): Promise<{ auditLog: AuditLogEntry; restoredQty?: number }>;
 
   editWeeklySettlement(
     input: EditWeeklySettlementInput,
@@ -328,4 +337,22 @@ export interface DatabaseAdapter {
   }): Promise<{ auditLog: AuditLogEntry }>;
 
   listAuditLogs(tenantId: string, limit?: number): Promise<AuditLogEntry[]>;
+
+  checkAuthLockout(
+    email: string,
+    ip: string,
+    nowMs?: number,
+  ): Promise<AuthLockoutStatus>;
+  recordAuthFailure(
+    email: string,
+    ip: string,
+    nowMs?: number,
+  ): Promise<AuthLockoutStatus>;
+  clearAuthLockout(email: string, ip: string): Promise<void>;
+
+  resetTenantWorkspace(input: {
+    tenantId: string;
+    userId: string;
+    scope: WorkspaceResetScope;
+  }): Promise<{ scope: WorkspaceResetScope; clearedCollections: string[] }>;
 }
